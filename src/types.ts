@@ -27,10 +27,20 @@ export interface LogDuckEvent {
   message?: string;
   /** When it happened. Defaults to server time if unset. */
   time?: Date | string;
-  /** Arbitrary JSON payload. */
+  /** Arbitrary JSON payload, at most 57,344 bytes (56 KiB) as compact UTF-8 JSON. */
   data?: Record<string, unknown>;
   /** Shown alongside the event in the dashboard (max 10 characters). */
   emoji?: string;
+}
+
+/** Per-call options for {@link LogDuckClient.send}. */
+export interface SendOptions {
+  /**
+   * Cancels the send, including a retry's wait. The call then rejects with
+   * the signal's reason (an `AbortError` by default) even when `throwOnError`
+   * is off. A send already received by the server may still be recorded.
+   */
+  signal?: AbortSignal;
 }
 
 /** What the API returns for an accepted event. */
@@ -75,13 +85,14 @@ export interface LogDuckOptions {
    * request. Default 10 seconds.
    *
    * The server rate-limits per API key in fixed one-minute windows, so its
-   * `Retry-After` can be as much as 60 seconds. Blocking a caller that long
+   * `Retry-After` can be as much as 60 seconds. The monthly event cap
+   * (`EVENT_CAP_EXCEEDED`) is never retried, whatever this says. Blocking a caller that long
    * is rarely acceptable, so when `Retry-After` exceeds this cap the client
    * gives up immediately. The failure carries {@link LogDuckError.retryAfterMs}
    * so the application can queue the event instead of losing it.
    */
   maxRetryDelayMs?: number;
-  /** Request timeout in milliseconds. Default 30 seconds. */
+  /** Timeout per attempt in milliseconds, covering the response body as well as the headers. Default 30 seconds. */
   timeoutMs?: number;
   /** API base URL. Override only for a self-hosted deployment or in tests. */
   baseUrl?: string;

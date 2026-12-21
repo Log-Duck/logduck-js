@@ -4,6 +4,7 @@ import type {
   LogDuckLogger,
   LogDuckOptions,
   LogDuckResponse,
+  SendOptions,
 } from './types.js';
 
 const DEFAULT_BASE_URL = 'https://api.logduck.com';
@@ -26,6 +27,15 @@ const TRANSIENT_RETRY_MS = 1000;
  * just asked us to back off.
  */
 const RETRY_AFTER_FALLBACK_MS = 60_000;
+
+/**
+ * The most `data` may weigh, as compact JSON in UTF-8 bytes. The server's rule
+ * (`MAX_EVENT_DATA_BYTES`); the whole request body is capped at 64 KiB.
+ */
+const DATA_BYTES_MAX = 56 * 1024;
+
+/** The server's code for the monthly event cap: a 429 that no retry clears before the cycle resets. */
+const EVENT_CAP_EXCEEDED = 'EVENT_CAP_EXCEEDED';
 
 const LIMITS = {
   type: 100,
@@ -72,7 +82,7 @@ export class LogDuckClient {
     const fetchImpl = options.fetch ?? globalThis.fetch;
     if (typeof fetchImpl !== 'function') {
       throw new LogDuckError(
-        'No fetch implementation available. LogDuck needs Node 18+ or an explicit `fetch` option.'
+        'No fetch implementation available. LogDuck needs Node 22+ or an explicit `fetch` option.'
       );
     }
     // Unbound `globalThis.fetch` throws "Illegal invocation" in browsers.
@@ -112,44 +122,59 @@ export class LogDuckClient {
    * Sends one event.
    *
    * Resolves to the created event, or to `null` when the send failed and
-   * `throwOnError` is off (the default).
+   * `throwOnError` is off (the default). Aborting `options.signal` rejects
+   * with the signal's reason whatever `throwOnError` says: a cancellation is
+   * the caller's own decision, not a failure to hide from it.
    */
-  async send(event: LogDuckEvent): Promise<LogDuckResponse | null> {
-    const validationError = this.validateEvent(event);
-    if (validationError) {
-      return this.fail(new LogDuckError(validationError, { status: 400 }), validationError);
+  async send(event: LogDuckEvent, options: SendOptions = {}): Promise<LogDuckResponse | null> {
+    const { signal } = options;
+    throwIfAborted(signal);
+
+    let body: string;
+    try {
+      const validationError = this.validateEvent(event);
+      if (validationError) {
+        return this.fail(new LogDuckError(validationError, { status: 400 }), validationError);
+      }
+      body = JSON.stringify({
+        type: event.type,
+        source: this.source,
+        subject: event.subject,
+        // The wire name is lowercase: a CloudEvents extension attribute name
+        // must be lowercase alphanumeric, and the server discards anything it
+        // does not recognise rather than erroring.
+        sessionid: event.sessionId,
+        message: event.message,
+        time: event.time instanceof Date ? event.time.toISOString() : event.time,
+        data: event.data,
+        emoji: event.emoji,
+      });
+    } catch (cause) {
+      // A circular or BigInt-holding `data`, or an invalid Date. With
+      // throwOnError off nothing may escape as an exception.
+      if (cause instanceof LogDuckError) throw cause;
+      const message = `could not serialise the event: ${describe(cause)}`;
+      return this.fail(new LogDuckError(message, { cause }), `LogDuck event failed: ${message}`);
     }
 
     // One key for the whole call, reused across retries: that is what makes a
     // retry safe, since the server deduplicates on it.
     const idempotencyKey = randomKey();
-    const payload = {
-      type: event.type,
-      source: this.source,
-      subject: event.subject,
-      // The wire name is lowercase: a CloudEvents extension attribute name
-      // must be lowercase alphanumeric, and the server discards anything it
-      // does not recognise rather than erroring.
-      sessionid: event.sessionId,
-      message: event.message,
-      time: event.time instanceof Date ? event.time.toISOString() : event.time,
-      data: event.data,
-      emoji: event.emoji,
-    };
-
     const maxAttempts = this.retryEnabled ? 2 : 1;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       let response: Response;
+      let text: string;
 
       try {
-        response = await this.post(payload, idempotencyKey);
+        ({ response, text } = await this.post(body, idempotencyKey, signal));
       } catch (cause) {
+        throwIfAborted(signal);
         // Network failure or timeout.
-        const message = cause instanceof Error ? cause.message : String(cause);
+        const message = describe(cause);
         if (attempt < maxAttempts) {
           this.warn(`LogDuck request failed (${message}), retrying...`);
-          await sleep(TRANSIENT_RETRY_MS);
+          await sleep(TRANSIENT_RETRY_MS, signal);
           continue;
         }
         return this.fail(
@@ -158,16 +183,14 @@ export class LogDuckClient {
         );
       }
 
-      const body = await response.text().catch(() => '');
-
       if (response.ok) {
         try {
-          return JSON.parse(body) as LogDuckResponse;
+          return JSON.parse(text) as LogDuckResponse;
         } catch (cause) {
           return this.fail(
             new LogDuckError('Failed to parse response', {
               status: response.status,
-              body,
+              body: text,
               cause,
             }),
             'LogDuck event failed: could not parse response'
@@ -175,48 +198,69 @@ export class LogDuckClient {
         }
       }
 
+      const serverError = parseErrorBody(text);
+      const status = response.status;
+      const code = serverError.code;
+      const retryAfterHeader = response.headers.get('retry-after');
+
+      // The monthly cap: nothing clears it before the billing cycle resets, so
+      // it is never retried and never waited for. Retry-After, when the server
+      // knows the reset, is passed through as a lower bound; there is no
+      // fallback, since a guessed minute would only invite a pointless retry.
+      if (status === 429 && code === EVENT_CAP_EXCEEDED) {
+        const retryAfterMs = retryAfterHeader ? parseRetryAfter(retryAfterHeader) : undefined;
+        const resetsAt = serverError.resetsAt;
+        const message = `Monthly event cap reached for this project; resets at ${
+          resetsAt ?? 'the start of the next billing cycle'
+        }`;
+        return this.fail(
+          new LogDuckError(message, { status, code, body: text, retryAfterMs }),
+          `LogDuck event dropped: ${message}`
+        );
+      }
+
       // 429 is the one 4xx worth retrying: the server tells us when its window
       // resets, and the unchanged Idempotency-Key makes the retry safe.
-      if (response.status === 429) {
-        const retryAfterMs = parseRetryAfter(response.headers.get('retry-after'));
+      if (status === 429) {
+        const retryAfterMs = parseRetryAfter(retryAfterHeader) ?? RETRY_AFTER_FALLBACK_MS;
 
         if (attempt < maxAttempts && retryAfterMs <= this.maxRetryDelayMs) {
           this.warn(`LogDuck rate limited, retrying in ${Math.round(retryAfterMs / 1000)}s...`);
-          await sleep(retryAfterMs);
+          await sleep(retryAfterMs, signal);
           continue;
         }
 
         // Out of attempts, or the wait is longer than a caller should be
         // blocked for. Surface retryAfterMs so the event can be queued.
+        const seconds = Math.round(retryAfterMs / 1000);
+        const message = `${stripPeriod(serverError.message ?? 'Rate limit exceeded')}. Retry after ${seconds}s.`;
         return this.fail(
-          new LogDuckError(
-            `Rate limit exceeded. Retry after ${Math.round(retryAfterMs / 1000)}s.`,
-            { status: 429, body, retryAfterMs }
-          ),
-          `LogDuck event dropped: rate limit exceeded, retry after ${Math.round(retryAfterMs / 1000)}s`
+          new LogDuckError(message, { status, code, body: text, retryAfterMs }),
+          `LogDuck event dropped: rate limit exceeded, retry after ${seconds}s`
         );
       }
 
       // Any other 4xx is our fault and will fail again identically.
-      if (response.status >= 400 && response.status < 500) {
-        const message = clientErrorMessage(response.status);
+      if (status >= 400 && status < 500) {
+        const message = serverError.message ?? clientErrorMessage(status);
         return this.fail(
-          new LogDuckError(message, { status: response.status, body }),
+          new LogDuckError(message, { status, code, body: text }),
           `LogDuck event failed: ${message}`
         );
       }
 
       if (attempt < maxAttempts) {
-        this.warn(`LogDuck request failed with status ${response.status}, retrying...`);
-        await sleep(TRANSIENT_RETRY_MS);
+        this.warn(`LogDuck request failed with status ${status}, retrying...`);
+        await sleep(TRANSIENT_RETRY_MS, signal);
         continue;
       }
 
       return this.fail(
-        new LogDuckError(
-          `Request failed with status ${response.status} after ${maxAttempts} attempts`,
-          { status: response.status, body }
-        ),
+        new LogDuckError(`Request failed with status ${status} after ${maxAttempts} attempts`, {
+          status,
+          code,
+          body: text,
+        }),
         `LogDuck event failed after ${maxAttempts} attempts`
       );
     }
@@ -225,39 +269,65 @@ export class LogDuckClient {
     return null;
   }
 
-  private post(payload: unknown, idempotencyKey: string): Promise<Response> {
-    // AbortSignal.timeout would be neater but is not in Node 18.0-18.13.
+  /**
+   * One attempt. The timeout covers reading the body as well as the headers:
+   * a server that sends headers and then stalls must not hang the caller.
+   */
+  private async post(
+    body: string,
+    idempotencyKey: string,
+    signal: AbortSignal | undefined
+  ): Promise<{ response: Response; text: string }> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    const timer = setTimeout(
+      () => controller.abort(new Error(`request timed out after ${this.timeoutMs} ms`)),
+      this.timeoutMs
+    );
+    const forward = (): void => controller.abort(signal?.reason);
+    signal?.addEventListener('abort', forward, { once: true });
 
-    return this.fetchImpl(`${this.baseUrl}/v1/events`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-Key': this.apiKey,
-        'Idempotency-Key': idempotencyKey,
-        'User-Agent': this.userAgent,
-      },
-      // undefined-valued keys drop out here, which is what the API expects for
-      // an omitted optional field.
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    }).finally(() => clearTimeout(timer));
+    try {
+      const response = await this.fetchImpl(`${this.baseUrl}/v1/events`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-API-Key': this.apiKey,
+          'Idempotency-Key': idempotencyKey,
+          'User-Agent': this.userAgent,
+        },
+        // undefined-valued keys dropped out in JSON.stringify, which is what
+        // the API expects for an omitted optional field.
+        body,
+        signal: controller.signal,
+      });
+      const text = await response.text();
+      return { response, text };
+    } catch (cause) {
+      // Report our own timeout as itself rather than as a generic AbortError.
+      if (controller.signal.aborted && !signal?.aborted) throw controller.signal.reason;
+      throw cause;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', forward);
+    }
   }
 
   private validateEvent(event: LogDuckEvent): string | null {
-    if (!event?.type?.trim()) return 'type is required';
+    if (typeof event?.type !== 'string' || !event.type.trim()) return 'type is required';
     if (event.type.length > LIMITS.type) return `type exceeds ${LIMITS.type} characters`;
     if (!this.source) return 'source is not configured';
     if (this.source.length > LIMITS.source) return `source exceeds ${LIMITS.source} characters`;
-    if ((event.subject?.length ?? 0) > LIMITS.subject)
-      return `subject exceeds ${LIMITS.subject} characters`;
-    if ((event.sessionId?.length ?? 0) > LIMITS.sessionId)
-      return `sessionId exceeds ${LIMITS.sessionId} characters`;
-    if ((event.message?.length ?? 0) > LIMITS.message)
-      return `message exceeds ${LIMITS.message} characters`;
-    if ((event.emoji?.length ?? 0) > LIMITS.emoji)
-      return `emoji exceeds ${LIMITS.emoji} characters`;
+    // Lengths are UTF-16 code units, as the server's own string length is.
+    for (const field of ['subject', 'sessionId', 'message', 'emoji'] as const) {
+      const value: unknown = event[field];
+      if (value === undefined) continue;
+      if (typeof value !== 'string') return `${field} must be a string`;
+      if (value.length > LIMITS[field]) return `${field} exceeds ${LIMITS[field]} characters`;
+    }
+    if (event.data !== undefined) {
+      const bytes = utf8Length(JSON.stringify(event.data) ?? '');
+      if (bytes > DATA_BYTES_MAX) return `data exceeds ${DATA_BYTES_MAX} bytes as JSON (${bytes})`;
+    }
     return null;
   }
 
@@ -282,7 +352,7 @@ function randomKey(): string {
   if (typeof globalThis.crypto?.randomUUID === 'function') {
     return globalThis.crypto.randomUUID();
   }
-  // Node 18 without a global crypto, and older browsers over plain HTTP.
+  // Older browsers over plain HTTP, where crypto.randomUUID is not exposed.
   let key = '';
   const alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
   for (let i = 0; i < 32; i++) {
@@ -291,17 +361,42 @@ function randomKey(): string {
   return key;
 }
 
-/** Handles both forms the spec allows: delta-seconds and an HTTP-date. */
-function parseRetryAfter(header: string | null): number {
-  if (!header) return RETRY_AFTER_FALLBACK_MS;
+/**
+ * Handles both forms the spec allows: delta-seconds and an HTTP-date.
+ * Undefined when the header is missing or unparseable.
+ */
+function parseRetryAfter(header: string | null): number | undefined {
+  if (!header) return undefined;
 
   const seconds = Number(header);
-  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+  if (header.trim() !== '' && Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
 
   const date = Date.parse(header);
   if (!Number.isNaN(date)) return Math.max(0, date - Date.now());
 
-  return RETRY_AFTER_FALLBACK_MS;
+  return undefined;
+}
+
+/**
+ * The server's error body is `{ error: { code, message, details? } }`. Anything
+ * else — an HTML page from a proxy, an empty body — yields nothing.
+ */
+function parseErrorBody(text: string): { code?: string; message?: string; resetsAt?: string } {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    const error = (parsed as { error?: unknown } | null)?.error;
+    if (typeof error === 'string') return { message: error || undefined };
+    if (!error || typeof error !== 'object') return {};
+    const { code, message, details } = error as { code?: unknown; message?: unknown; details?: unknown };
+    const resetsAt = (details as { resetsAt?: unknown } | null | undefined)?.resetsAt;
+    return {
+      code: typeof code === 'string' ? code : undefined,
+      message: typeof message === 'string' && message ? message : undefined,
+      resetsAt: typeof resetsAt === 'string' ? resetsAt : undefined,
+    };
+  } catch {
+    return {};
+  }
 }
 
 function clientErrorMessage(status: number): string {
@@ -309,14 +404,51 @@ function clientErrorMessage(status: number): string {
     case 400:
       return 'Validation error';
     case 401:
-      return 'Invalid API key';
+      return 'API key missing, invalid, expired or revoked';
     case 403:
-      return 'API key expired or unauthorized';
+      return 'Refused: the project or environment is archived, or this key does not allow this origin';
+    case 413:
+      return 'Payload too large';
     default:
       return `Request failed with status ${status}`;
   }
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function utf8Length(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+function describe(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+function stripPeriod(text: string): string {
+  return text.replace(/\.+$/, '');
+}
+
+function abortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+}
+
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw abortReason(signal);
+}
+
+/** Resolves after `ms`, or rejects with the abort reason as soon as `signal` aborts. */
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(abortReason(signal));
+      return;
+    }
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(abortReason(signal!));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
