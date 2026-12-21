@@ -109,4 +109,6 @@ jobs:
       # generating it anyway, and if a future npm rejects the combination the
       # run fails loudly rather than quietly shipping without attestation.
       - name: Publish
-        run: npm publish --provenance --access public
+        # --tag latest is explicit because 1.1.0 is numbered below the retired 2.x
+        # releases, and npm will not implicitly move `latest` to a lower version.
+        run: npm publish --provenance --access public --tag latest
