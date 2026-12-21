@@ -3,7 +3,8 @@
 Official JavaScript and TypeScript SDK for [LogDuck](https://logduck.com) — send
 events from your app and get notified about the ones that matter.
 
-Works in Node 18+, Deno, Bun, Cloudflare Workers and the browser. No runtime
+Tested on Node 22, 24 and 26 and in the browser. It uses only `fetch`, so Deno,
+Bun and Cloudflare Workers should work too, but they are not tested. No runtime
 dependencies.
 
 ```bash
@@ -47,7 +48,7 @@ const logduck = new LogDuckClient({
   throwOnError: false,                    // optional, default false — true throws instead of returning null
   retryEnabled: true,                     // optional, default true  — retry once on 5xx, network errors and 429
   maxRetryDelayMs: 10_000,                // optional, default 10000 — never block your caller longer than this
-  timeoutMs: 30_000,                      // optional, default 30000 — per-request timeout
+  timeoutMs: 30_000,                      // optional, default 30000 — per attempt, response body included
   baseUrl: 'https://api.logduck.com',     // optional — override only for a self-hosted deployment
   logger: console,                        // optional, default console — anything with a .warn() method
   fetch: globalThis.fetch,                // optional — inject a fetch implementation, mainly for tests
@@ -59,10 +60,16 @@ await logduck.send({
   sessionId: 'sess_8f21c',                // optional — groups related events, max 256 chars
   message: 'Order placed on the Pro plan', // optional — the push notification body, max 500 chars
   time: new Date(),                       // optional — defaults to when the server received it
-  data: { total: 4999, currency: 'NOK' }, // optional — any JSON-serialisable object
+  data: { total: 4999, currency: 'NOK' }, // optional — any JSON-serialisable object, max 56 KiB as JSON
   emoji: '🛒',                             // optional — shown next to the event, max 10 chars
+}, {
+  signal: AbortSignal.timeout(5_000),     // optional — cancels the send, retries included
 });
 ```
+
+Lengths are counted in UTF-16 code units, as the server counts them. `data` is
+measured as compact UTF-8 JSON, and anything over 57,344 bytes is refused
+before it is sent.
 
 One client per process is enough — it holds no connection state.
 
@@ -84,6 +91,9 @@ rejected with a 400. Dots are the conventional separator.
 
 By default `send` **never throws**. It returns `null` and logs a warning — a
 logging SDK that throws can take down the code it was only meant to observe.
+That covers invalid input too, such as circular `data`. The one exception is
+your own `signal`: aborting it rejects with the signal's reason (an
+`AbortError`), because you asked for it.
 
 ```ts
 const result = await logduck.send({ type: 'order.placed' });
@@ -114,14 +124,27 @@ const event: LogDuckEvent = { type: 'order.placed', subject: 'order_9127' };
 try {
   await logduck.send(event);
 } catch (error) {
-  if (error instanceof LogDuckError && error.retryAfterMs !== undefined) {
+  if (error instanceof LogDuckError && error.code === 'EVENT_CAP_EXCEEDED') {
+    // The project's monthly event cap. Nothing gets through until the cycle resets.
+  } else if (error instanceof LogDuckError && error.retryAfterMs !== undefined) {
     // Rate limited for longer than the client will wait — queue it rather than lose it.
     retryQueue.push({ event, notBefore: Date.now() + error.retryAfterMs });
   }
 }
 ```
 
-`LogDuckError` carries `status`, `body`, `retryAfterMs` and `cause`.
+`LogDuckError` carries `status`, `code` (the server's error code, when the
+response had one), `body`, `retryAfterMs` and `cause`. Its message is the
+server's when the server gave one.
+
+| Status | `code` | Meaning |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | The event was refused, e.g. a `type` with a hyphen |
+| 401 | `AUTHENTICATION_ERROR` | API key missing, invalid, expired or revoked |
+| 403 | `AUTHORIZATION_ERROR` | The project or environment is archived, or the key does not allow this origin |
+| 413 | `PAYLOAD_TOO_LARGE` | The request body is over 64 KiB |
+| 429 | `RATE_LIMIT_ERROR` | Too many events this minute; `retryAfterMs` says when to try again |
+| 429 | `EVENT_CAP_EXCEEDED` | The project's monthly event cap is reached. Never retried; `retryAfterMs` is the time to the reset when the server knows it, otherwise unset |
 
 ## Retries and rate limits
 
@@ -140,7 +163,8 @@ that raw HTTP does not — the endpoint *requires* the header (16–36 character
 | Response | Behaviour |
 |---|---|
 | 5xx, network failure, timeout | retried once after 1 second |
-| 429 | retried once after the server's `Retry-After`, but only if that fits inside `maxRetryDelayMs` |
+| 429 rate limit | retried once after the server's `Retry-After`, but only if that fits inside `maxRetryDelayMs` |
+| 429 `EVENT_CAP_EXCEEDED` | never retried — nothing clears it before the billing cycle resets |
 | Any other 4xx | never retried — it will fail identically the second time |
 
 The server rate-limits each API key in fixed one-minute windows, so `Retry-After`
@@ -153,11 +177,24 @@ of losing it.
 
 Every event comes back with more on it than you sent. LogDuck resolves the
 request itself and stores the result as flat fields you cannot set — an event
-can never claim an origin that is not its own:
+can never claim an origin that is not its own.
+
+What depends on the key. A **server** key keeps the address and the User-Agent.
+A **client** key (one held by an app or page on someone's device) keeps
+neither: the address is used for the location lookup and discarded, and the
+User-Agent is reduced to coarse buckets.
+
+| Field | Key | |
+|---|---|---|
+| `requestip`, `requestagent` | server | The address and User-Agent the request came from |
+| `requestdevice`, `requestbrowser` | client | Device class and browser family, from the User-Agent |
+| `requestuaversion` | client | Version of the classifier that produced those two |
+| `sourcetype` | both | `server` or `client`, once the key's type has been set |
+
+Every event, whatever the key:
 
 | Field | |
 |---|---|
-| `requestip`, `requestagent` | The address and User-Agent the request came from |
 | `requestcountry`, `requestcontinent` | ISO 3166-1 alpha-2, and one of `AF`/`AN`/`AS`/`EU`/`NA`/`OC`/`SA` |
 | `requestregion` | First-level subdivision — state, province or region — by name |
 | `requestcity`, `requestcityid` | City name, and its GeoNames id, which tells Portland, Oregon from Portland, Maine |
@@ -193,7 +230,12 @@ const usage = createUsage({ key: 'ld_...' });   // a client key, with your origi
 
 That records a `page.view` now and on every `pushState`, `replaceState` and
 `popstate`, and a `page.leave` (time on page, scroll depth) when the tab is
-hidden, batched and sent with `sendBeacon` so nothing is lost on navigation.
+hidden. Hits are batched and sent with `fetch`; a batch that meets a 5xx, a 429
+or a network failure is kept and retried after `Retry-After` or a growing
+backoff, up to 200 hits in memory. When the tab is hidden, what is queued goes
+by `sendBeacon`, which survives navigation but cannot be retried, so hits can
+still be lost when a page closes offline. Hash-only navigations (`#/route`) are
+not tracked automatically.
 Or as a script tag, with no bundler:
 
 ```html
@@ -207,22 +249,30 @@ A server key is refused.
 
 | Option / method | |
 |---|---|
+| `key` | Required: a client key, with the site's origins listed |
 | `autoTrack: false` | For a router the SDK cannot see; call `usage.page({ path, referrer, title })` yourself. Each call ends the previous page (its `page.leave`), and hiding the tab ends the last one, exactly as with auto-tracking |
 | `usage.notFound()` | The current page was a 404 |
 | `usage.search(term)` | A site search. Stored only if the environment has search terms switched on; digit runs of six or more are masked on the server |
-| `dimensions`, `usage.setDimensions({...})` | Up to ten lowercase keys describing the page — `dealer`, `section`, `variant` — never an identifier (keys like `email` or `user_id` are refused) |
+| `dimensions`, `usage.setDimensions({...})` | Up to ten lowercase keys describing the page — `dealer`, `section`, `variant` — never an identifier: keys the server reserves, like `email` or `user_id`, are dropped with a warning |
 | `sampleRate: 8` | Send one hit in eight. A power of two up to 1,024, and the environment must allow it (off by default); sent hits carry the rate and the dashboard weights them back |
 | `consent(true)` | The visitor agreed to be recognised across visits: a random visitor ID is minted and kept in local storage, or in a first-party cookie when `cookieDomain` is set (`.example.com` for one visitor across subdomains). `consent(false)` deletes it. Ignored under Global Privacy Control. Stored by the server only once your organization has switched identity collection on in Settings and declared its basis; until then it is stripped and counted |
+| `host` | The hostname to report, when one key serves several. Defaults to `location.hostname` |
+| `flushIntervalMs` | How long hits wait to be batched. Default 1,000 |
+| `logger` | Anything with a `.warn()` method. Defaults to `console` |
+| `baseUrl` | Override only for a self-hosted deployment |
 | `identify(userId)` | Links later hits to your own user from an authenticated session, and marks them logged in. Needs no consent call and stores nothing on the device, so it works under a contract, legitimate-interest or public-task basis. `identify('')` clears it |
 
-Until `consent(true)` is called, nothing is stored on or read from the visitor's
-device: no cookie, no local or session storage, no persistent fingerprint. Page
+Until `consent(true)` is called, nothing is stored on the visitor's device: no
+cookie, no local or session storage, no persistent fingerprint. The one thing
+read is the SDK's own visitor ID (`logduck_vid`), so a consent given on an
+earlier visit is honoured; it is absent unless that consent was given. Page
 views are joined into sessions on the server, under a key that changes every day
 and never leaves it. The cookie banner, if your basis is consent, is yours; the
 SDK shows none.
 Without a `document` — server rendering, a worker — `createUsage` returns an
-inert object and every call is a no-op. The first non-204 of a session is
-warned once in the console, so a wrong key or an unlisted origin is visible
+inert object and every call is a no-op. Paths, referrers and titles over the
+server's limits are cut to fit, and time on page is capped at 24 hours. The
+first refusal (a 4xx other than 429) of a session is warned once in the console, so a wrong key or an unlisted origin is visible
 rather than silently counted as nothing. Ad blockers block the API host for
 roughly a fifth to a third of visitors; a first-party collection domain is
 planned.
@@ -271,7 +321,10 @@ npm install
 npm test
 npm run typecheck
 npm run build
+npm run check:exports   # the packed types, as each module resolution sees them
 ```
+
+Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
 Releases are published by CI. Run `npm version <patch|minor|major>` and push the
 tag; `publish.yml` refuses the release if the tag and `package.json` disagree, or
