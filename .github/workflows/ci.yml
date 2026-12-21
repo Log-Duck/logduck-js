@@ -1,4 +1,4 @@
-# Typecheck, test and build on every PR and push.
+# Typecheck, test and build on every PR and push, and weekly.
 #
 # The build runs even though nothing consumes its output here: `tsup` emits the
 # .d.ts files through a separate rollup pass that `tsc --noEmit` never
@@ -9,6 +9,11 @@ on:
   pull_request:
   push:
     branches: [main]
+  # Weekly, so a new Node release or a registry change that breaks the package
+  # shows up even in a quiet month.
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -21,9 +26,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 18 is the floor declared in package.json engines — the version that
-        # first shipped a global fetch. 22 and 24 are the current LTS lines.
-        node: ["18", "22", "24"]
+        # The supported Node lines as of 2026-12: 26 is Active LTS, 22 and 24
+        # are Maintenance LTS. 22 is the floor declared in package.json engines;
+        # 20 reached end of life on 2026-04-30.
+        node: ["22", "24", "26"]
     steps:
       - uses: actions/checkout@v6
 
@@ -36,3 +42,10 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+
+      # Packs the package and resolves both entry points the way TypeScript
+      # does under node10, node16 (from CJS and from ESM) and bundler
+      # resolution. A wrong `types` condition in the exports map compiles fine
+      # here and only breaks a consumer, which is how 2.2.0 shipped ESM
+      # declarations to CommonJS projects.
+      - run: npm run check:exports

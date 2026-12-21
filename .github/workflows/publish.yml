@@ -94,6 +94,7 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - run: npm run check:exports
 
       # `npm publish` runs prepublishOnly, which builds. Publishing the built
       # dist without that would risk shipping a stale one from the cache.
