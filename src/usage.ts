@@ -1,3 +1,4 @@
+import { parseRetryAfter, utf8Length } from './http.js';
 import { isPowerOfTwo, sampleKeeps } from './sampling.js';
 import type { LogDuckLogger } from './types.js';
 
@@ -18,6 +19,30 @@ const SAMPLE_RATE_MAX = 1024;
 const DIMENSION_KEYS_MAX = 10;
 const DIMENSION_VALUE_MAX = 256;
 const DIMENSION_KEY = /^[a-z][a-z0-9_]{0,63}$/;
+/** The server refuses a body larger than this with a 413, so batches are cut to fit. */
+const BODY_BYTES_MAX = 64 * 1024;
+/** The server's field limits (UTF-16 code units). A hit over any of them is discarded whole. */
+const PATH_MAX = 2048;
+const REFERRER_MAX = 2048;
+const TITLE_MAX = 512;
+const HOST_MAX = 253;
+const DURATION_MAX_MS = 86_400_000;
+/** Wait after a 5xx or a network failure without Retry-After; doubled on each failure in a row. */
+const RETRY_INITIAL_MS = 2_000;
+const RETRY_MAX_MS = 5 * 60_000;
+
+/**
+ * Copied from RESERVED_DIMENSION_KEYS in the LogDuck server's
+ * functions/src/shared/schemas/hit.ts. The server refuses every hit that carries one of these,
+ * and dimensions ride on every hit, so one such key would silence the whole site: it is dropped
+ * here instead, with a warning.
+ */
+const RESERVED_DIMENSION_KEYS = new Set([
+  'id', 'uid', 'sub', 'ip', 'email', 'mail', 'phone', 'name', 'username', 'address',
+  'user', 'userid', 'user_id', 'visitor', 'visitorid', 'visitor_id', 'session', 'sessionid', 'session_id',
+  'customer_id', 'customerid', 'member_id', 'memberid', 'account_id', 'accountid',
+  'device_id', 'deviceid', 'install_id', 'installid', 'token', 'fingerprint',
+]);
 
 /** Configuration for {@link createUsage}. */
 export interface UsageOptions {
@@ -226,7 +251,13 @@ export function createUsage(options: UsageOptions): Usage {
   let userId: string | undefined;
   let warnedGpc = false;
   const queue: Hit[] = [];
+  // Halves of a batch the server refused as too large, each sent on its own before the queue.
+  const splits: Hit[][] = [];
   let timer: ReturnType<typeof setTimeout> | undefined;
+  // Set while a failed batch waits to be retried; nothing is sent by fetch until it fires.
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let backoffMs = 0;
+  let inFlight = false;
   let warnedOnce = false;
   let stopped = false;
 
@@ -246,6 +277,12 @@ export function createUsage(options: UsageOptions): Usage {
     const id = randomId();
     if (!sampleKeeps(id, sampleRate)) return;
     const full: Hit = { id, time: new Date(now()).toISOString(), sessionid, platform: 'web', sdkversion: VERSION, samplerate: sampleRate, ...hit };
+    // Cut to the server's limits: over any of them the server discards the hit and still answers 204.
+    full.path = full.path.slice(0, PATH_MAX);
+    if (full.referrer !== undefined) full.referrer = full.referrer.slice(0, REFERRER_MAX);
+    if (full.title !== undefined) full.title = full.title.slice(0, TITLE_MAX);
+    if (full.host !== undefined) full.host = full.host.slice(0, HOST_MAX);
+    if (full.durationms !== undefined) full.durationms = Math.min(DURATION_MAX_MS, full.durationms);
     if (dimensions && !full.dimensions) full.dimensions = dimensions;
     if (visitorId) full.visitorid = visitorId;
     if (userId) {
@@ -259,35 +296,99 @@ export function createUsage(options: UsageOptions): Usage {
   }
 
   /**
-   * A beacon is what survives the page going away, so unload flushes use it. Everything else
-   * goes through fetch with keepalive, which is the one path that can see the response: the
-   * first non-204 of the session is warned once, so a wrong key or an unlisted origin is
-   * visible in the console rather than silently counted as nothing.
+   * Fetch with keepalive is the one path that can see the response, so it carries everything
+   * except the hide flush. A batch that fails for a reason that may pass — a 5xx, a 429, the
+   * network — goes back to the front of the queue and is retried after `Retry-After`, or after a
+   * backoff that doubles. A refusal (any other 4xx) is dropped, and the first of the session is
+   * warned once, so a wrong key or an unlisted origin is visible in the console rather than
+   * silently counted as nothing. One request is in flight at a time.
+   *
+   * When the page is hidden, everything queued goes by beacon, because a beacon is what
+   * survives the page going away. It is best effort: a beacon cannot read its response, so what
+   * the server refuses then is lost.
    */
   function flush(reason: 'batch' | 'timer' | 'hide' | 'manual'): void {
     if (timer) {
       clearTimeout(timer);
       timer = undefined;
     }
-    while (queue.length > 0) {
-      const batch = queue.splice(0, HITS_PER_REQUEST);
-      const body = JSON.stringify({ key: options.key, hits: batch });
-      if (reason === 'hide' && beacon && beacon(url, body)) continue;
-      if (!fetchImpl) {
-        if (beacon) beacon(url, body);
+    if ((reason === 'hide' || !fetchImpl) && beacon) {
+      for (let batch = takeBatch(); batch; batch = takeBatch()) {
+        if (!beacon(url, batch.body)) {
+          // Refused (too large or too many queued): leave it to fetch.
+          splits.unshift(batch.hits);
+          break;
+        }
+      }
+    }
+    pump();
+  }
+
+  /** The next batch: a split half first, else up to fifty hits whose body fits under the cap. */
+  function takeBatch(): { hits: Hit[]; body: string } | undefined {
+    const split = splits.shift();
+    if (split) return { hits: split, body: bodyOf(split) };
+    const hits: Hit[] = [];
+    let bytes = utf8Length(bodyOf([]));
+    while (queue.length > 0 && hits.length < HITS_PER_REQUEST) {
+      const hitBytes = utf8Length(JSON.stringify(queue[0])) + (hits.length > 0 ? 1 : 0);
+      if (bytes + hitBytes > BODY_BYTES_MAX) {
+        if (hits.length > 0) break;
+        queue.shift();
+        warn('a hit larger than 64 KiB was dropped');
         continue;
       }
-      fetchImpl(url, { method: 'POST', body, keepalive: true, credentials: 'omit', headers: { 'Content-Type': 'text/plain' } })
-        .then((response) => {
-          if (response.status !== 204 && !warnedOnce) {
+      hits.push(queue.shift()!);
+      bytes += hitBytes;
+    }
+    return hits.length > 0 ? { hits, body: bodyOf(hits) } : undefined;
+  }
+
+  function bodyOf(hits: Hit[]): string {
+    return JSON.stringify({ key: options.key, hits });
+  }
+
+  function pump(): void {
+    if (!fetchImpl || inFlight || retryTimer) return;
+    const batch = takeBatch();
+    if (!batch) return;
+    inFlight = true;
+    fetchImpl(url, { method: 'POST', body: batch.body, keepalive: true, credentials: 'omit', headers: { 'Content-Type': 'text/plain' } })
+      .then(
+        (response) => {
+          if (response.ok) {
+            backoffMs = 0;
+          } else if (response.status === 413) {
+            if (batch.hits.length > 1) {
+              const half = Math.ceil(batch.hits.length / 2);
+              splits.unshift(batch.hits.slice(0, half), batch.hits.slice(half));
+            } else {
+              warn('a hit was dropped: the server refused it as too large');
+            }
+          } else if (response.status === 429 || response.status >= 500) {
+            retryLater(batch.hits, parseRetryAfter(response.headers.get('retry-after')));
+          } else if (!warnedOnce) {
             warnedOnce = true;
             warn(`the server answered ${response.status}; hits from this page are not being recorded`);
           }
-        })
-        .catch(() => {
-          // Network failures are the beacon's problem too; there is nothing a page can do.
-        });
-    }
+        },
+        () => retryLater(batch.hits, undefined)
+      )
+      .finally(() => {
+        inFlight = false;
+        pump();
+      });
+  }
+
+  /** Puts a batch back at the front of the queue and waits before sending again. */
+  function retryLater(hits: Hit[], retryAfterMs: number | undefined): void {
+    queue.unshift(...hits);
+    if (queue.length > DEFAULT_QUEUE_LIMIT) queue.splice(0, queue.length - DEFAULT_QUEUE_LIMIT);
+    backoffMs = backoffMs ? Math.min(backoffMs * 2, RETRY_MAX_MS) : RETRY_INITIAL_MS;
+    retryTimer = setTimeout(() => {
+      retryTimer = undefined;
+      pump();
+    }, retryAfterMs ?? backoffMs);
   }
 
   function pathOf(options?: PageOptions): string {
@@ -430,6 +531,10 @@ function cleanDimensions(input: Record<string, string> | undefined, warn: (messa
   for (const [key, value] of Object.entries(input)) {
     if (!DIMENSION_KEY.test(key)) {
       warn(`dimension "${key}" dropped: keys are lowercase identifiers of at most 64 characters`);
+      continue;
+    }
+    if (RESERVED_DIMENSION_KEYS.has(key)) {
+      warn(`dimension "${key}" dropped: dimensions must not carry an identifier`);
       continue;
     }
     if (typeof value !== 'string') {

@@ -299,6 +299,133 @@ describe('createUsage', () => {
     expect(warnings).toHaveLength(1);
   });
 
+  it('keeps a batch the server failed (5xx) and retries it after a backoff, the same hits in the same order', async () => {
+    fetchMock.mockResolvedValueOnce(ok(503));
+    const usage = make({ autoTrack: false });
+    usage.page({ path: '/a' });
+    usage.page({ path: '/b' });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Nothing is sent while the batch waits, even when the next flush comes round.
+    usage.page({ path: '/c' });
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(500);
+    const [first, second] = sentBodies(fetchMock);
+    expect(second!.hits.slice(0, 3).map((h) => h.id)).toEqual(first!.hits.map((h) => h.id));
+    expect(second!.hits.map((h) => [h.type, h.path])).toEqual([
+      ['page.view', '/a'],
+      ['page.leave', '/a'],
+      ['page.view', '/b'],
+      ['page.leave', '/b'],
+      ['page.view', '/c'],
+    ]);
+    expect(silent.warn).not.toHaveBeenCalled();
+    usage.stop();
+  });
+
+  it('honours Retry-After on a 429', async () => {
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 429, headers: { 'Retry-After': '10' } }));
+    const usage = make({ autoTrack: false });
+    usage.page({ path: '/a' });
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(9_900);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(sentBodies(fetchMock)[1]!.hits[0]).toMatchObject({ path: '/a' });
+    usage.stop();
+  });
+
+  it('keeps a batch through network failures, backing off further each time', async () => {
+    fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch')).mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    const usage = make({ autoTrack: false });
+    usage.page({ path: '/a' });
+    await vi.advanceTimersByTimeAsync(1000); // first attempt
+    await vi.advanceTimersByTimeAsync(2000); // second, after 2 s
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(3999);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1); // third, after 4 s
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(sentBodies(fetchMock).map((b) => b.hits[0]!.path)).toEqual(['/a', '/a', '/a']);
+    usage.stop();
+  });
+
+  it('still sends everything by beacon when the page is hidden during a backoff', async () => {
+    fetchMock.mockResolvedValueOnce(ok(503));
+    const usage = make({ autoTrack: false });
+    usage.page({ path: '/a' });
+    await vi.advanceTimersByTimeAsync(1000);
+    Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true, writable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    const body = JSON.parse(beacon.mock.calls[0]![1] as string) as Sent;
+    expect(body.hits.map((h) => h.type)).toEqual(['page.view', 'page.leave']);
+    usage.stop();
+  });
+
+  it('splits a batch the server refuses as too large, and drops a single hit it refuses with a warning', async () => {
+    fetchMock.mockResolvedValueOnce(ok(413));
+    const usage = make({ autoTrack: false });
+    usage.search('one');
+    usage.search('two');
+    usage.search('three');
+    await vi.advanceTimersByTimeAsync(1000);
+    const sizes = sentBodies(fetchMock).map((b) => b.hits.map((h) => h.term));
+    expect(sizes).toEqual([['one', 'two', 'three'], ['one', 'two'], ['three']]);
+    usage.stop();
+
+    fetchMock.mockReset().mockResolvedValue(ok(413));
+    silent.warn.mockClear();
+    const single = make({ autoTrack: false });
+    single.search('alone');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(silent.warn).toHaveBeenCalledWith(expect.stringContaining('refused it as too large'));
+    single.stop();
+  });
+
+  it('cuts batches so every body stays under 64 KiB, losing no hit', async () => {
+    const big = { path: '/' + 'p'.repeat(3000), referrer: 'https://r.example/' + 'r'.repeat(3000), title: 't'.repeat(1000) };
+    const dimensions = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`d${i}`, '\u20ac'.repeat(256)]));
+    const usage = make({ autoTrack: false, dimensions });
+    for (let i = 0; i < 40; i++) usage.notFound(big);
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(0);
+    const bodies = fetchMock.mock.calls.map(([, init]) => (init as RequestInit).body as string);
+    expect(bodies.length).toBeGreaterThan(1);
+    for (const body of bodies) expect(new TextEncoder().encode(body).length).toBeLessThanOrEqual(65_536);
+    expect(sentBodies(fetchMock).flatMap((b) => b.hits).length).toBe(40 + 39);
+    usage.stop();
+  });
+
+  it("cuts path, referrer and title to the server's limits and caps time on page at a day", async () => {
+    const usage = make({ autoTrack: false });
+    usage.page({ path: '/' + 'p'.repeat(3000), referrer: 'r'.repeat(3000), title: 't'.repeat(600) });
+    vi.advanceTimersByTime(25 * 60 * 60 * 1000);
+    usage.page({ path: '/next' });
+    await vi.advanceTimersByTimeAsync(1000);
+    const hits = sentBodies(fetchMock).flatMap((b) => b.hits);
+    expect((hits[0]!.path as string).length).toBe(2048);
+    expect((hits[0]!.referrer as string).length).toBe(2048);
+    expect((hits[0]!.title as string).length).toBe(512);
+    expect(hits[1]).toMatchObject({ type: 'page.leave', durationms: 86_400_000 });
+    expect((hits[1]!.path as string).length).toBe(2048);
+    usage.stop();
+  });
+
+  it('drops dimension keys the server reserves for identifiers, with a warning, and keeps the hit', async () => {
+    const usage = make({ autoTrack: false, dimensions: { section: 'docs', email: 'a@b.c', user_id: '7' } });
+    usage.page();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(sentBodies(fetchMock)[0]!.hits[0]!.dimensions).toEqual({ section: 'docs' });
+    expect(silent.warn).toHaveBeenCalledWith(expect.stringContaining('dimension "email" dropped'));
+    expect(silent.warn).toHaveBeenCalledWith(expect.stringContaining('dimension "user_id" dropped'));
+    usage.stop();
+  });
+
   it('consent and identify are no-ops that do not throw', () => {
     const usage = make({ autoTrack: false });
     expect(() => usage.consent(true)).not.toThrow();

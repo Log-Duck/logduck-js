@@ -1,4 +1,5 @@
 import { LogDuckError } from './errors.js';
+import { parseRetryAfter, utf8Length } from './http.js';
 import type {
   LogDuckEvent,
   LogDuckLogger,
@@ -362,22 +363,6 @@ function randomKey(): string {
 }
 
 /**
- * Handles both forms the spec allows: delta-seconds and an HTTP-date.
- * Undefined when the header is missing or unparseable.
- */
-function parseRetryAfter(header: string | null): number | undefined {
-  if (!header) return undefined;
-
-  const seconds = Number(header);
-  if (header.trim() !== '' && Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
-
-  const date = Date.parse(header);
-  if (!Number.isNaN(date)) return Math.max(0, date - Date.now());
-
-  return undefined;
-}
-
-/**
  * The server's error body is `{ error: { code, message, details? } }`. Anything
  * else — an HTML page from a proxy, an empty body — yields nothing.
  */
@@ -412,10 +397,6 @@ function clientErrorMessage(status: number): string {
     default:
       return `Request failed with status ${status}`;
   }
-}
-
-function utf8Length(text: string): number {
-  return new TextEncoder().encode(text).length;
 }
 
 function describe(cause: unknown): string {
