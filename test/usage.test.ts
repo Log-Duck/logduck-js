@@ -604,11 +604,18 @@ describe('createUsage', () => {
     third.stop();
   });
 
-  it('drops a visitor ID stored without an expiry', () => {
+  it('migrates a visitor ID stored without an expiry: same ID, thirteen months from now', async () => {
+    const clock = Date.UTC(2026, 5, 1);
     localStorage.setItem('logduck_vid', 'f'.repeat(32));
-    const usage = make({ autoTrack: false });
-    usage.page();
-    expect(localStorage.getItem('logduck_vid')).toBeNull();
+    const usage = make({ autoTrack: false, now: () => clock });
+    usage.page({ path: '/a' });
+    await vi.advanceTimersByTimeAsync(1000);
+
+    expect(JSON.parse(localStorage.getItem('logduck_vid')!)).toEqual({
+      id: 'f'.repeat(32),
+      expires: clock + 13 * 30 * 24 * 60 * 60 * 1000,
+    });
+    expect(sentBodies(fetchMock)[0]!.hits[0]!.visitorid).toBe('f'.repeat(32));
     usage.stop();
   });
 

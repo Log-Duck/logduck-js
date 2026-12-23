@@ -185,16 +185,23 @@ function gpcSignalled(): boolean {
 /**
  * The stored visitor ID, if consent was granted on an earlier visit; cookie first, then local
  * storage. The cookie expires by itself; local storage does not, so it holds the expiry beside
- * the ID, and an expired entry - or one without an expiry - is removed and reads as absent.
+ * the ID, and an expired entry is removed and reads as absent. A bare ID from an earlier version
+ * is migrated in place to an entry with an expiry.
  */
 function readVisitorId(nowMs: number): string | undefined {
   try {
     const fromCookie = document.cookie.split(';').map((c) => c.trim()).find((c) => c.startsWith(`${VISITOR_KEY}=`));
     if (fromCookie) return fromCookie.slice(VISITOR_KEY.length + 1) || undefined;
     const stored = localStorage.getItem(VISITOR_KEY);
-    if (stored === null) return undefined;
+    if (!stored) return undefined;
     const entry = parseStoredVisitor(stored);
-    if (entry && entry.expires > nowMs) return entry.id;
+    if (!entry) {
+      // Written before IDs carried an expiry: the bare ID. Kept, and given the full lifetime
+      // from now, since when it was minted is not known.
+      localStorage.setItem(VISITOR_KEY, JSON.stringify({ id: stored, expires: nowMs + VISITOR_MAX_AGE_S * 1000 }));
+      return stored;
+    }
+    if (entry.expires > nowMs) return entry.id;
     localStorage.removeItem(VISITOR_KEY);
     return undefined;
   } catch {
@@ -209,7 +216,7 @@ function parseStoredVisitor(stored: string): { id: string; expires: number } | u
       return { id: parsed.id, expires: parsed.expires };
     }
   } catch {
-    // Not ours, or written before IDs carried an expiry.
+    // A bare ID, written before IDs carried an expiry.
   }
   return undefined;
 }

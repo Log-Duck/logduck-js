@@ -24,7 +24,7 @@ All notable changes to this package. The format follows
 - A request body over 64 KiB is refused before sending (413, `PAYLOAD_TOO_LARGE`).
 - A 3xx is not retried.
 - `logduck/usage`: one tracker per page. A second `createUsage` before `stop()` warns and returns the running one.
-- `logduck/usage`: the visitor ID in local storage expires after thirteen months, as the cookie does. An ID stored by an earlier version, which has no expiry, is dropped.
+- `logduck/usage`: the visitor ID in local storage expires after thirteen months, as the cookie does. An ID stored by an earlier version, which has no expiry, is kept and given thirteen months from the first visit after upgrading.
 - `engines` is `>=22`, and CI tests Node 22, 24 and 26. Node 18 and 20 are past end of life.
 - Dev tooling: vitest 5, jsdom 31, tsup 9, TypeScript 6.
 
