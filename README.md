@@ -243,8 +243,8 @@ is recorded on the task after the history call, so the title is the one your
 router sets after navigating. One tracker runs per page: calling `createUsage`
 again before `stop()` (a React StrictMode double effect, a hot reload) warns and
 returns the one already running. Hits are batched and sent with `fetch`; a batch that meets a 5xx, a 429
-or a network failure is kept and retried after `Retry-After` or a growing
-backoff, up to 200 hits in memory; past that the oldest are dropped, with one
+or a network failure is kept and retried after a growing
+backoff, or after `Retry-After` when that is longer, up to 200 hits in memory; past that the oldest are dropped, with one
 warning. When the tab is hidden, what is queued goes
 by `sendBeacon`, which survives navigation but cannot be retried, so hits can
 still be lost when a page closes offline. Hash-only navigations (`#/route`) are

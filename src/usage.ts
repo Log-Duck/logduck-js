@@ -27,9 +27,11 @@ const REFERRER_MAX = 2048;
 const TITLE_MAX = 512;
 const HOST_MAX = 253;
 const DURATION_MAX_MS = 86_400_000;
-/** Wait after a 5xx or a network failure without Retry-After; doubled on each failure in a row. */
+/** Least wait after a 429, a 5xx or a network failure; doubled on each failure in a row. */
 const RETRY_INITIAL_MS = 2_000;
 const RETRY_MAX_MS = 5 * 60_000;
+/** Longest delay a timer can hold; anything longer fires at once. */
+const TIMER_MAX_MS = 2 ** 31 - 1;
 
 /**
  * Copied from RESERVED_DIMENSION_KEYS in the LogDuck server's
@@ -285,7 +287,9 @@ export function createUsage(options: UsageOptions): Usage {
     ? (target: string, body: string) => navigator.sendBeacon(target, body)
     : undefined);
 
-  if (!options.key) warn('no key configured - every request will be refused');
+  // Trimmed, as the events client does: a pasted newline would get every hit refused.
+  const key = typeof options.key === 'string' ? options.key.trim() : '';
+  if (!key) warn('no key configured - every request will be refused');
 
   let sampleRate = options.sampleRate ?? 1;
   if (!isPowerOfTwo(sampleRate) || sampleRate > SAMPLE_RATE_MAX) {
@@ -357,8 +361,8 @@ export function createUsage(options: UsageOptions): Usage {
   /**
    * Fetch with keepalive is the one path that can see the response, so it carries everything
    * except the hide flush. A batch that fails for a reason that may pass — a 5xx, a 429, the
-   * network — goes back to the front of the queue and is retried after `Retry-After`, or after a
-   * backoff that doubles. A refusal (any other 4xx) is dropped, and the first of the session is
+   * network — goes back to the front of the queue and is retried after a backoff that doubles, or
+   * after `Retry-After` when that is longer. A refusal (any other 4xx) is dropped, and the first of the session is
    * warned once, so a wrong key or an unlisted origin is visible in the console rather than
    * silently counted as nothing. One request is in flight at a time.
    *
@@ -404,7 +408,7 @@ export function createUsage(options: UsageOptions): Usage {
   }
 
   function bodyOf(hits: Hit[]): string {
-    return JSON.stringify({ key: options.key, hits });
+    return JSON.stringify({ key, hits });
   }
 
   function pump(): void {
@@ -412,7 +416,7 @@ export function createUsage(options: UsageOptions): Usage {
     const batch = takeBatch();
     if (!batch) return;
     inFlight = true;
-    fetchImpl(url, { method: 'POST', body: batch.body, keepalive: true, credentials: 'omit', headers: { 'Content-Type': 'text/plain' } })
+    fetchImpl(url, { method: 'POST', body: batch.body, keepalive: true, credentials: 'omit', redirect: 'manual', headers: { 'Content-Type': 'text/plain' } })
       .then(
         (response) => {
           if (response.ok) {
@@ -428,7 +432,8 @@ export function createUsage(options: UsageOptions): Usage {
             retryLater(batch.hits, parseRetryAfter(response.headers.get('retry-after')));
           } else if (!warnedOnce) {
             warnedOnce = true;
-            warn(`the server answered ${response.status}; hits from this page are not being recorded`);
+            // A browser hides a redirect it was told not to follow behind status 0.
+            warn(`the server answered ${response.status || 'with a redirect'}; hits from this page are not being recorded`);
           }
         },
         () => retryLater(batch.hits, undefined)
@@ -449,7 +454,11 @@ export function createUsage(options: UsageOptions): Usage {
     }
   }
 
-  /** Puts a batch back at the front of the queue and waits before sending again. */
+  /**
+   * Puts a batch back at the front of the queue and waits before sending again. `Retry-After` can
+   * only lengthen the wait: a zero, or a date already past (a proxy's, or a fast client clock),
+   * would otherwise resend at once and in a loop.
+   */
   function retryLater(hits: Hit[], retryAfterMs: number | undefined): void {
     queue.unshift(...hits);
     trimQueue();
@@ -457,7 +466,7 @@ export function createUsage(options: UsageOptions): Usage {
     retryTimer = setTimeout(() => {
       retryTimer = undefined;
       pump();
-    }, retryAfterMs ?? backoffMs);
+    }, Math.min(Math.max(retryAfterMs ?? 0, backoffMs), TIMER_MAX_MS));
   }
 
   function locationPath(): string {

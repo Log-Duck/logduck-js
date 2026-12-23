@@ -247,7 +247,9 @@ export class LogDuckClient {
       }
 
       const serverError = parseErrorBody(text);
-      const status = response.status;
+      // A browser hides a redirect it was told not to follow behind status 0.
+      const redirected = response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400);
+      const status = response.status || undefined;
       const code = serverError.code;
       const retryAfterHeader = response.headers.get('retry-after');
 
@@ -288,10 +290,12 @@ export class LogDuckClient {
         );
       }
 
-      // Any other 4xx is our fault and will fail again identically; a 3xx fetch did not follow
-      // will not change on a retry either. Only a 5xx is worth another attempt.
-      if (status < 500) {
-        const message = serverError.message ?? clientErrorMessage(status);
+      // Any other 4xx is our fault and will fail again identically; a redirect, which is never
+      // followed, will not change on a retry either. Only a 5xx is worth another attempt.
+      if (status === undefined || status < 500) {
+        const message = redirected
+          ? 'Request was redirected; check baseUrl'
+          : (serverError.message ?? clientErrorMessage(status));
         return this.fail(
           new LogDuckError(message, { status, code, body: text }),
           `LogDuck event failed: ${message}`
@@ -355,6 +359,8 @@ export class LogDuckClient {
         // the API expects for an omitted optional field.
         body,
         signal: controller.signal,
+        // The API never redirects, and following one would hand X-API-Key to wherever it points.
+        redirect: 'manual',
       });
       const text = await response.text();
       return { response, text };
@@ -446,7 +452,7 @@ function parseErrorBody(text: string): { code?: string; message?: string; resets
   }
 }
 
-function clientErrorMessage(status: number): string {
+function clientErrorMessage(status: number | undefined): string {
   switch (status) {
     case 400:
       return 'Validation error';

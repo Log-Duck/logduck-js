@@ -352,6 +352,52 @@ describe('createUsage', () => {
     usage.stop();
   });
 
+  it.each([
+    ['zero', 503, '0'],
+    ['a past date', 503, 'Wed, 21 Oct 2015 07:28:00 GMT'],
+    ['zero on a 429', 429, '0'],
+  ])('never retries sooner than the backoff: Retry-After is %s', async (_name, status, header) => {
+    fetchMock.mockImplementation(async () => new Response(null, { status, headers: { 'Retry-After': header } }));
+    const usage = make({ autoTrack: false });
+    usage.page({ path: '/a' });
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1); // after 2 s
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(3999);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1); // after 4 s more
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('caps a Retry-After longer than a timer can hold, instead of resending at once', async () => {
+    const timeout = vi.spyOn(globalThis, 'setTimeout');
+    fetchMock.mockImplementation(async () => new Response(null, { status: 429, headers: { 'Retry-After': '2592000' } }));
+    const usage = make({ autoTrack: false });
+    usage.page({ path: '/a' });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(timeout).toHaveBeenLastCalledWith(expect.any(Function), 2 ** 31 - 1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    timeout.mockRestore();
+  });
+
+  it('trims the key', async () => {
+    const usage = make({ key: ' ld_test\n' });
+    usage.flush();
+    expect(sentBodies(fetchMock)[0]!.key).toBe('ld_test');
+  });
+
+  it('does not follow a redirect, and says so once', async () => {
+    fetchMock.mockResolvedValue({ ok: false, status: 0, type: 'opaqueredirect', headers: new Headers() });
+    make().flush();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect((fetchMock.mock.calls[0]![1] as RequestInit).redirect).toBe('manual');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(silent.warn).toHaveBeenCalledWith(expect.stringContaining('with a redirect'));
+  });
+
   it('keeps a batch through network failures, backing off further each time', async () => {
     fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch')).mockRejectedValueOnce(new TypeError('Failed to fetch'));
     const usage = make({ autoTrack: false });

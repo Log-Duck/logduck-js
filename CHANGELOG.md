@@ -4,9 +4,9 @@ All notable changes to this package. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the package uses
 [Semantic Versioning](https://semver.org/).
 
-## [1.1.0] - Unreleased
+## [1.1.0] - 2026-12-23
 
-1.1.0 starts the version line LogDuck launches with. The earlier 2.x and 3.x releases were pre-launch and are being retired from the registry; their history is kept below.
+1.1.0 starts the version line LogDuck launches with. The earlier 2.x releases were pre-launch and are being retired from the registry; their history is kept below.
 
 ### Added
 - `send(event, { signal })`: an `AbortSignal` cancels the send, including the wait before a retry. Aborting rejects with the signal's reason, even with `throwOnError` off.
@@ -22,7 +22,8 @@ All notable changes to this package. The format follows
 - `timeoutMs: Infinity` (or 0, or anything too long for a timer) means no timeout. Before, it failed every send at once.
 - The API key is trimmed. An empty key, a key with a control character, or a `baseUrl` that is not an absolute https URL (http only for localhost) fails every send locally as a configuration error, instead of as a retried network failure; `validateConfiguration()` reports each.
 - A request body over 64 KiB is refused before sending (413, `PAYLOAD_TOO_LARGE`).
-- A 3xx is not retried.
+- A redirect is neither followed nor retried, so the API key is never passed on to another address.
+- `logduck/usage`: the key is trimmed. After a failure, `Retry-After` can lengthen the wait but never shorten it below the backoff: a zero, a past date or an over-long value resent in a loop before.
 - `logduck/usage`: one tracker per page. A second `createUsage` before `stop()` warns and returns the running one.
 - `logduck/usage`: the visitor ID in local storage expires after thirteen months, as the cookie does. An ID stored by an earlier version, which has no expiry, is kept and given thirteen months from the first visit after upgrading.
 - `engines` is `>=22`, and CI tests Node 22, 24 and 26. Node 18 and 20 are past end of life.

@@ -261,6 +261,21 @@ describe('LogDuckClient', () => {
       expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
+    it.each([
+      ['Node (the 3xx itself)', () => new Response(null, { status: 307 }), 307],
+      ['a browser (an opaque response)', () => ({ ok: false, status: 0, type: 'opaqueredirect', headers: new Headers(), text: async (): Promise<string> => '' }), undefined],
+    ])('reports a redirect instead of following it: %s', async (_name, response, status) => {
+      const fetchMock = vi.fn().mockImplementation(async () => response());
+      const client = new LogDuckClient(opts(fetchMock, { throwOnError: true }));
+
+      await expect(client.send({ type: 'user.signup' })).rejects.toMatchObject({
+        status,
+        message: 'Request was redirected; check baseUrl',
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect((fetchMock.mock.calls[0]![1] as RequestInit).redirect).toBe('manual');
+    });
+
     it('fails a 2xx whose body is not a JSON object, with a warning', async () => {
       const fetchMock = vi.fn().mockResolvedValue(new Response('null', { status: 200 }));
       const warn = vi.fn();
