@@ -48,10 +48,11 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
-          cache: npm
+          # No dependency cache in the publishing job: a cache written by another
+          # workflow run is not something an npm release should build from.
           registry-url: https://registry.npmjs.org
 
       # Node 22 ships npm 10, which predates trusted publishing and would fall
@@ -68,13 +69,16 @@ jobs:
         run: |
           pkg=$(node -p "require('./package.json').version")
 
-          # A manual run has no tag to check against, so package.json stands alone.
-          if [[ "${{ github.ref_type }}" == "tag" ]]; then
-            tag="${GITHUB_REF_NAME#v}"
-            if [[ "$tag" != "$pkg" ]]; then
-              echo "::error::Tag says $tag but package.json says $pkg."
-              exit 1
-            fi
+          # A manual run too must be started on a v* tag (gh workflow run publish.yml --ref v1.1.0):
+          # from a branch it would publish whatever that branch holds, with no tag to match.
+          if [[ "${{ github.ref_type }}" != "tag" || "$GITHUB_REF_NAME" != v* ]]; then
+            echo "::error::Publishing runs only on a v* tag; this run is on ${{ github.ref_type }} '$GITHUB_REF_NAME'."
+            exit 1
+          fi
+          tag="${GITHUB_REF_NAME#v}"
+          if [[ "$tag" != "$pkg" ]]; then
+            echo "::error::Tag says $tag but package.json says $pkg."
+            exit 1
           fi
 
           echo "Publishing version $pkg"
