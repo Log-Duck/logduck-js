@@ -60,7 +60,11 @@ export interface LogDuckLogger {
 
 /** Configuration for {@link LogDuckClient}. */
 export interface LogDuckOptions {
-  /** Your LogDuck API key (required). Must start with `ld_`. */
+  /**
+   * Your LogDuck API key (required). Must start with `ld_`. Surrounding
+   * whitespace is trimmed; a key that is then empty or holds a control
+   * character is a configuration error, and every send fails locally.
+   */
   apiKey: string;
   /**
    * Identifies the app or service sending events (required, max 200).
@@ -90,11 +94,26 @@ export interface LogDuckOptions {
    * is rarely acceptable, so when `Retry-After` exceeds this cap the client
    * gives up immediately. The failure carries {@link LogDuckError.retryAfterMs}
    * so the application can queue the event instead of losing it.
+   *
+   * It also bounds the whole send: a send never blocks longer than
+   * `timeoutMs + maxRetryDelayMs` (40 s by default), retries and their waits
+   * included. A retry whose wait would not end inside that budget is not made.
    */
   maxRetryDelayMs?: number;
-  /** Timeout per attempt in milliseconds, covering the response body as well as the headers. Default 30 seconds. */
+  /**
+   * Timeout per attempt in milliseconds, covering connecting, the headers and
+   * the response body. Default 30 seconds. A second attempt gets only what is
+   * left of the `timeoutMs + maxRetryDelayMs` budget. `Infinity` (or any value
+   * that is not a positive number a timer can hold) means no timeout, and then
+   * no total budget either.
+   */
   timeoutMs?: number;
-  /** API base URL. Override only for a self-hosted deployment or in tests. */
+  /**
+   * API base URL. Override only for a self-hosted deployment or in tests.
+   * Must be an absolute `https` URL; plain `http` is accepted only for
+   * `localhost`, `127.0.0.1` and `[::1]`. Anything else is a configuration
+   * error: every send fails locally, without a request.
+   */
   baseUrl?: string;
   /** Where warnings go. Defaults to `console`. */
   logger?: LogDuckLogger;

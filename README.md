@@ -47,9 +47,9 @@ const logduck = new LogDuckClient({
   source: 'checkout-api',                 // required — which app sent this, max 200 chars
   throwOnError: false,                    // optional, default false — true throws instead of returning null
   retryEnabled: true,                     // optional, default true  — retry once on 5xx, network errors and 429
-  maxRetryDelayMs: 10_000,                // optional, default 10000 — never block your caller longer than this
-  timeoutMs: 30_000,                      // optional, default 30000 — per attempt, response body included
-  baseUrl: 'https://api.logduck.com',     // optional — override only for a self-hosted deployment
+  maxRetryDelayMs: 10_000,                // optional, default 10000 — longest wait before a 429 retry
+  timeoutMs: 30_000,                      // optional, default 30000 — per attempt, response body included; Infinity = none
+  baseUrl: 'https://api.logduck.com',     // optional — https only (http for localhost); for a self-hosted deployment
   logger: console,                        // optional, default console — anything with a .warn() method
   fetch: globalThis.fetch,                // optional — inject a fetch implementation, mainly for tests
 });
@@ -162,10 +162,15 @@ that raw HTTP does not — the endpoint *requires* the header (16–36 character
 
 | Response | Behaviour |
 |---|---|
-| 5xx, network failure, timeout | retried once after 1 second |
+| 5xx, network failure, timeout | retried once after 1 second, if that fits in the budget below |
 | 429 rate limit | retried once after the server's `Retry-After`, but only if that fits inside `maxRetryDelayMs` |
 | 429 `EVENT_CAP_EXCEEDED` | never retried — nothing clears it before the billing cycle resets |
-| Any other 4xx | never retried — it will fail identically the second time |
+| Any other 4xx, or a 3xx | never retried — it will fail identically the second time |
+
+A send never blocks longer than `timeoutMs + maxRetryDelayMs` (40 s by
+default). The second attempt gets only what is left of that budget, and a retry
+whose wait would not end inside it is not made; running out is reported as a
+timeout.
 
 The server rate-limits each API key in fixed one-minute windows, so `Retry-After`
 can be as much as 60 seconds. Blocking your caller that long is rarely

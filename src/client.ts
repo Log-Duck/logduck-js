@@ -35,6 +35,12 @@ const RETRY_AFTER_FALLBACK_MS = 60_000;
  */
 const DATA_BYTES_MAX = 56 * 1024;
 
+/** The most the whole request body may weigh, in UTF-8 bytes: the server answers 413 above it. */
+const BODY_BYTES_MAX = 64 * 1024;
+
+/** Longest delay a timer can hold; anything longer fires at once (and Infinity is clamped to 1 ms). */
+const TIMER_MAX_MS = 2 ** 31 - 1;
+
 /** The server's code for the monthly event cap: a 429 that no retry clears before the cycle resets. */
 const EVENT_CAP_EXCEEDED = 'EVENT_CAP_EXCEEDED';
 
@@ -65,18 +71,24 @@ export class LogDuckClient {
   private readonly maxRetryDelayMs: number;
   private readonly timeoutMs: number;
   private readonly baseUrl: string;
+  private readonly baseUrlValid: boolean;
+  private readonly apiKeyValid: boolean;
   private readonly logger: LogDuckLogger;
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly userAgent: string;
 
   constructor(options: LogDuckOptions) {
-    this.apiKey = options.apiKey ?? '';
+    this.apiKey = typeof options.apiKey === 'string' ? options.apiKey.trim() : '';
+    // A control character (a pasted newline, a tab) cannot go in a header: fetch would throw
+    // it as a network failure and retry it. It is a configuration error instead.
+    this.apiKeyValid = this.apiKey !== '' && !/[\u0000-\u001f\u007f]/.test(this.apiKey);
     this.source = options.source ?? '';
     this.throwOnError = options.throwOnError ?? false;
     this.retryEnabled = options.retryEnabled ?? true;
     this.maxRetryDelayMs = options.maxRetryDelayMs ?? 10_000;
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.baseUrl = (options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, '');
+    this.baseUrlValid = isUsableBaseUrl(this.baseUrl);
     this.logger = options.logger ?? console;
     this.userAgent = `LogDuck-JS/${VERSION}`;
 
@@ -90,7 +102,11 @@ export class LogDuckClient {
     this.fetchImpl = fetchImpl.bind(globalThis);
 
     if (!this.apiKey) this.warn('LogDuck API key is not configured - all requests will fail');
+    else if (!this.apiKeyValid) this.warn('LogDuck API key is invalid - all requests will fail');
     if (!this.source) this.warn('LogDuck source is not configured - all requests will fail');
+    if (!this.baseUrlValid) {
+      this.warn('LogDuck baseUrl is not an absolute https URL (http only for localhost) - all requests will fail');
+    }
   }
 
   /**
@@ -103,6 +119,9 @@ export class LogDuckClient {
     if (!this.apiKey) {
       this.warn('LogDuck validation failed: API key is not configured');
       valid = false;
+    } else if (!this.apiKeyValid) {
+      this.warn('LogDuck validation failed: API key is invalid');
+      valid = false;
     } else if (!this.apiKey.startsWith('ld_')) {
       this.warn("LogDuck validation failed: API key must start with 'ld_'");
       valid = false;
@@ -113,6 +132,11 @@ export class LogDuckClient {
       valid = false;
     } else if (this.source.length > LIMITS.source) {
       this.warn(`LogDuck validation failed: source exceeds ${LIMITS.source} characters`);
+      valid = false;
+    }
+
+    if (!this.baseUrlValid) {
+      this.warn('LogDuck validation failed: baseUrl is not an absolute https URL (http only for localhost)');
       valid = false;
     }
 
@@ -158,35 +182,58 @@ export class LogDuckClient {
       return this.fail(new LogDuckError(message, { cause }), `LogDuck event failed: ${message}`);
     }
 
+    const bodyBytes = utf8Length(body);
+    if (bodyBytes > BODY_BYTES_MAX) {
+      const message = `event is ${bodyBytes} bytes as JSON; the limit is ${BODY_BYTES_MAX}`;
+      return this.fail(
+        new LogDuckError(message, { status: 413, code: 'PAYLOAD_TOO_LARGE' }),
+        `LogDuck event failed: ${message}`
+      );
+    }
+
     // One key for the whole call, reused across retries: that is what makes a
     // retry safe, since the server deduplicates on it.
     const idempotencyKey = randomKey();
     const maxAttempts = this.retryEnabled ? 2 : 1;
 
+    // The whole send, retries and their waits included, fits in timeout + maxRetryDelay: each
+    // attempt gets what is left of that, up to timeoutMs, and a retry is made only when its
+    // wait ends before the budget does. No timeout means no budget.
+    const attemptLimit = asLimit(this.timeoutMs);
+    const budget = attemptLimit === undefined ? undefined : attemptLimit + Math.max(0, this.maxRetryDelayMs);
+    const started = Date.now();
+    const remaining = (): number | undefined => (budget === undefined ? undefined : budget - (Date.now() - started));
+    const fits = (wait: number): boolean => budget === undefined || Date.now() - started + wait < budget;
+
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       let response: Response;
       let text: string;
+      const canRetry = attempt < maxAttempts;
 
       try {
-        ({ response, text } = await this.post(body, idempotencyKey, signal));
+        const left = remaining();
+        const limit = left === undefined ? attemptLimit : Math.min(attemptLimit!, Math.max(0, left));
+        ({ response, text } = await this.post(body, idempotencyKey, signal, limit));
       } catch (cause) {
         throwIfAborted(signal);
         // Network failure or timeout.
         const message = describe(cause);
-        if (attempt < maxAttempts) {
+        if (canRetry && fits(TRANSIENT_RETRY_MS)) {
           this.warn(`LogDuck request failed (${message}), retrying...`);
           await sleep(TRANSIENT_RETRY_MS, signal);
           continue;
         }
         return this.fail(
-          new LogDuckError(`${message} (after ${maxAttempts} attempts)`, { cause }),
-          `LogDuck event failed after ${maxAttempts} attempts: ${message}`
+          new LogDuckError(`${message} (after ${attempts(attempt)})`, { cause }),
+          `LogDuck event failed after ${attempts(attempt)}: ${message}`
         );
       }
 
       if (response.ok) {
         try {
-          return JSON.parse(text) as LogDuckResponse;
+          const parsed: unknown = JSON.parse(text);
+          if (typeof parsed !== 'object' || parsed === null) throw new Error('not a JSON object');
+          return parsed as LogDuckResponse;
         } catch (cause) {
           return this.fail(
             new LogDuckError('Failed to parse response', {
@@ -225,7 +272,7 @@ export class LogDuckClient {
       if (status === 429) {
         const retryAfterMs = parseRetryAfter(retryAfterHeader) ?? RETRY_AFTER_FALLBACK_MS;
 
-        if (attempt < maxAttempts && retryAfterMs <= this.maxRetryDelayMs) {
+        if (canRetry && retryAfterMs <= this.maxRetryDelayMs && fits(retryAfterMs)) {
           this.warn(`LogDuck rate limited, retrying in ${Math.round(retryAfterMs / 1000)}s...`);
           await sleep(retryAfterMs, signal);
           continue;
@@ -241,8 +288,9 @@ export class LogDuckClient {
         );
       }
 
-      // Any other 4xx is our fault and will fail again identically.
-      if (status >= 400 && status < 500) {
+      // Any other 4xx is our fault and will fail again identically; a 3xx fetch did not follow
+      // will not change on a retry either. Only a 5xx is worth another attempt.
+      if (status < 500) {
         const message = serverError.message ?? clientErrorMessage(status);
         return this.fail(
           new LogDuckError(message, { status, code, body: text }),
@@ -250,19 +298,19 @@ export class LogDuckClient {
         );
       }
 
-      if (attempt < maxAttempts) {
+      if (canRetry && fits(TRANSIENT_RETRY_MS)) {
         this.warn(`LogDuck request failed with status ${status}, retrying...`);
         await sleep(TRANSIENT_RETRY_MS, signal);
         continue;
       }
 
       return this.fail(
-        new LogDuckError(`Request failed with status ${status} after ${maxAttempts} attempts`, {
+        new LogDuckError(`Request failed with status ${status} after ${attempts(attempt)}`, {
           status,
           code,
           body: text,
         }),
-        `LogDuck event failed after ${maxAttempts} attempts`
+        `LogDuck event failed after ${attempts(attempt)}`
       );
     }
 
@@ -271,19 +319,21 @@ export class LogDuckClient {
   }
 
   /**
-   * One attempt. The timeout covers reading the body as well as the headers:
-   * a server that sends headers and then stalls must not hang the caller.
+   * One attempt, limited to `limitMs` (undefined: no limit). The limit covers
+   * connecting, the headers and reading the body: a server that sends headers
+   * and then stalls must not hang the caller.
    */
   private async post(
     body: string,
     idempotencyKey: string,
-    signal: AbortSignal | undefined
+    signal: AbortSignal | undefined,
+    limitMs: number | undefined
   ): Promise<{ response: Response; text: string }> {
     const controller = new AbortController();
-    const timer = setTimeout(
-      () => controller.abort(new Error(`request timed out after ${this.timeoutMs} ms`)),
-      this.timeoutMs
-    );
+    const timer =
+      limitMs === undefined
+        ? undefined
+        : setTimeout(() => controller.abort(new Error('request timed out')), limitMs);
     const forward = (): void => controller.abort(signal?.reason);
     signal?.addEventListener('abort', forward, { once: true });
 
@@ -316,8 +366,11 @@ export class LogDuckClient {
   private validateEvent(event: LogDuckEvent): string | null {
     if (typeof event?.type !== 'string' || !event.type.trim()) return 'type is required';
     if (event.type.length > LIMITS.type) return `type exceeds ${LIMITS.type} characters`;
+    if (!this.apiKey) return 'API key is not configured';
+    if (!this.apiKeyValid) return 'API key is invalid';
     if (!this.source) return 'source is not configured';
     if (this.source.length > LIMITS.source) return `source exceeds ${LIMITS.source} characters`;
+    if (!this.baseUrlValid) return 'baseUrl is not an absolute https URL (http only for localhost)';
     // Lengths are UTF-16 code units, as the server's own string length is.
     for (const field of ['subject', 'sessionId', 'message', 'emoji'] as const) {
       const value: unknown = event[field];
@@ -397,6 +450,30 @@ function clientErrorMessage(status: number): string {
     default:
       return `Request failed with status ${status}`;
   }
+}
+
+function attempts(count: number): string {
+  return count === 1 ? '1 attempt' : `${count} attempts`;
+}
+
+/** A usable timer length, or undefined for none: infinite, non-positive, or too long for a timer. */
+function asLimit(ms: number): number | undefined {
+  return Number.isFinite(ms) && ms > 0 && ms <= TIMER_MAX_MS ? ms : undefined;
+}
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+/** An absolute https URL with a host; plain http only for a loopback host. */
+function isUsableBaseUrl(baseUrl: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(baseUrl);
+  } catch {
+    return false;
+  }
+  if (!url.hostname) return false;
+  if (url.protocol === 'https:') return true;
+  return url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname);
 }
 
 function describe(cause: unknown): string {
