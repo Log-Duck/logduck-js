@@ -310,8 +310,11 @@ Going direct means you take on what the SDK handles: generating a valid
 
 ## Logging
 
-Warnings go to `console` unless you pass something else with a `.warn()` method
-— `pino`, `winston` and `bunyan` all qualify:
+Warnings go to `console` unless you pass something else with a `.warn()` method.
+A failed send calls `warn(message, error)`, with the `LogDuckError` (status,
+code, body) as the second argument. `winston` keeps it as passed; `pino` and
+`bunyan` take the error object first and would treat it as a format argument
+and drop it, so give them a small adapter:
 
 ```ts
 import { LogDuckClient } from 'logduck';
@@ -321,7 +324,7 @@ const log = pino();
 const logduck = new LogDuckClient({
   apiKey: process.env.LOGDUCK_API_KEY!,
   source: 'checkout-api',
-  logger: log,
+  logger: { warn: (message, err) => (err ? log.warn({ err }, message) : log.warn(message)) },
 });
 ```
 

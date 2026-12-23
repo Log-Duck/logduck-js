@@ -51,8 +51,9 @@ export interface LogDuckResponse {
 }
 
 /**
- * Anything with a `warn` method — `console` satisfies it, as do pino, winston
- * and bunyan.
+ * Anything with a `warn` method — `console` satisfies it, as does winston. A
+ * failed send passes the {@link LogDuckError} as the second argument; pino and
+ * bunyan expect the error first, so wrap them: `{ warn: (m, err) => log.warn({ err }, m) }`.
  */
 export interface LogDuckLogger {
   warn(message: string, ...args: unknown[]): void;
