@@ -7,6 +7,9 @@ Tested on Node 22, 24 and 26 and in the browser. It uses only `fetch`, so Deno,
 Bun and Cloudflare Workers should work too, but they are not tested. No runtime
 dependencies.
 
+In a browser, use a **client key** created in the dashboard with your site's
+origins listed. A server key sent from a web page is refused with a 403.
+
 ```bash
 npm install logduck
 ```
