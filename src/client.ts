@@ -337,7 +337,12 @@ export class LogDuckClient {
     const forward = (): void => controller.abort(signal?.reason);
     signal?.addEventListener('abort', forward, { once: true });
 
-    try {
+    // A fetch that ignores its signal (an injected one, say) must not outlast the limit either.
+    const aborted = new Promise<never>((_resolve, reject) => {
+      controller.signal.addEventListener('abort', () => reject(controller.signal.reason), { once: true });
+    });
+
+    const attempt = async (): Promise<{ response: Response; text: string }> => {
       const response = await this.fetchImpl(`${this.baseUrl}/v1/events`, {
         method: 'POST',
         headers: {
@@ -353,6 +358,10 @@ export class LogDuckClient {
       });
       const text = await response.text();
       return { response, text };
+    };
+
+    try {
+      return await Promise.race([attempt(), aborted]);
     } catch (cause) {
       // Report our own timeout as itself rather than as a generic AbortError.
       if (controller.signal.aborted && !signal?.aborted) throw controller.signal.reason;

@@ -611,6 +611,16 @@ describe('LogDuckClient', () => {
       expect(second.signal?.aborted).toBe(true);
     });
 
+    it('bounds an attempt even when the fetch ignores its signal', async () => {
+      const deaf = vi.fn().mockImplementation(() => new Promise(() => {}));
+      const client = new LogDuckClient(opts(deaf, { timeoutMs: 300, maxRetryDelayMs: 100, throwOnError: true }));
+
+      const settled = client.send({ type: 'user.signup' }).catch((e: unknown) => e);
+      await vi.advanceTimersByTimeAsync(300);
+
+      expect(await settled).toMatchObject({ message: 'request timed out (after 1 attempt)' });
+    });
+
     it('never blocks longer than 40 s with the defaults, even when both attempts hang', async () => {
       const hang = vi.fn().mockImplementation(
         (_url: string, init: RequestInit) =>
