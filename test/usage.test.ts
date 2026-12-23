@@ -1,9 +1,14 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createUsage } from '../src/usage.js';
+import { createUsage, type Usage } from '../src/usage.js';
 import { fnv1a32, sampleKeeps } from '../src/sampling.js';
 
 const silent = { warn: vi.fn() };
+
+/** No lone surrogate (String.prototype.isWellFormed, which the compile target predates). */
+function wellFormed(text: string): boolean {
+  return !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(text);
+}
 
 function ok(status = 204): Response {
   return new Response(null, { status });
@@ -51,14 +56,21 @@ describe('createUsage', () => {
     Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true, writable: true });
   });
 
+  // One tracker runs per page, so every test's trackers are stopped before the next test.
+  const created: Usage[] = [];
+
   afterEach(() => {
+    for (const usage of created.splice(0)) usage.stop();
     vi.useRealTimers();
     localStorage.clear();
     document.cookie = 'logduck_vid=; Max-Age=0; Path=/';
   });
 
-  const make = (extra: Record<string, unknown> = {}) =>
-    createUsage({ key: 'ld_test', logger: silent, fetch: fetchMock as never, sendBeacon: beacon as never, baseUrl: 'https://api.test', ...extra });
+  const make = (extra: Record<string, unknown> = {}) => {
+    const usage = createUsage({ key: 'ld_test', logger: silent, fetch: fetchMock as never, sendBeacon: beacon as never, baseUrl: 'https://api.test', ...extra });
+    created.push(usage);
+    return usage;
+  };
 
   it('records a page view on creation and posts it as a text/plain batch with the key in the body', async () => {
     const usage = make();
@@ -98,7 +110,8 @@ describe('createUsage', () => {
     second.page({ path: '/b' });
     await vi.advanceTimersByTimeAsync(1000);
     second.stop();
-    const [a, b] = sentBodies(fetchMock).map((body) => body!.hits[0]!.sessionid);
+    const views = sentBodies(fetchMock).flatMap((body) => body.hits).filter((h) => h.type === 'page.view');
+    const [a, b] = views.map((h) => h.sessionid);
     expect(a).not.toBe(b);
     expect(sessionStorage.length).toBe(0);
     expect(localStorage.length).toBe(0);
@@ -224,7 +237,7 @@ describe('createUsage', () => {
     await vi.advanceTimersByTimeAsync(1000);
     const id = sentBodies(fetchMock)[0]!.hits[0]!.visitorid as string;
     expect(id).toMatch(/^[0-9a-f]{32}$/);
-    expect(localStorage.getItem('logduck_vid')).toBe(id);
+    expect(JSON.parse(localStorage.getItem('logduck_vid')!)).toMatchObject({ id });
     first.stop();
 
     // A later page load finds it without asking again.
@@ -244,7 +257,7 @@ describe('createUsage', () => {
   });
 
   it('ignores consent under Global Privacy Control, with one warning, and drops an ID stored earlier', async () => {
-    localStorage.setItem('logduck_vid', 'f'.repeat(32));
+    localStorage.setItem('logduck_vid', JSON.stringify({ id: 'f'.repeat(32), expires: Date.now() + 86_400_000 }));
     Object.defineProperty(navigator, 'globalPrivacyControl', { value: true, configurable: true });
     try {
       const usage = make({ autoTrack: false });
@@ -430,6 +443,173 @@ describe('createUsage', () => {
     const usage = make({ autoTrack: false });
     expect(() => usage.consent(true)).not.toThrow();
     expect(() => usage.identify('u1')).not.toThrow();
+  });
+
+  it('records an SPA view with the title the router sets after the history call', async () => {
+    const usage = make();
+    await vi.advanceTimersByTimeAsync(1000);
+    fetchMock.mockClear();
+
+    window.history.pushState({}, '', '/docs');
+    document.title = 'Docs';
+    await vi.advanceTimersByTimeAsync(1000);
+
+    const hits = sentBodies(fetchMock).flatMap((b) => b.hits);
+    expect(hits.filter((h) => h.type === 'page.view')).toEqual([expect.objectContaining({ path: '/docs', title: 'Docs' })]);
+    usage.stop();
+  });
+
+  it('counts a push followed by a replace in the same task as one navigation', async () => {
+    const usage = make();
+    await vi.advanceTimersByTimeAsync(1000);
+    fetchMock.mockClear();
+
+    window.history.pushState({}, '', '/docs');
+    window.history.replaceState({}, '', '/docs/intro');
+    await vi.advanceTimersByTimeAsync(1000);
+
+    const hits = sentBodies(fetchMock).flatMap((b) => b.hits);
+    expect(hits.map((h) => [h.type, h.path])).toEqual([
+      ['page.leave', '/pricing?utm_source=newsletter'],
+      ['page.view', '/docs/intro'],
+    ]);
+    usage.stop();
+  });
+
+  it('takes no same-URL replaceState for a navigation after page() reported a custom path', async () => {
+    const usage = make();
+    await vi.advanceTimersByTimeAsync(1000);
+    usage.page({ path: '/products/:id' });
+    await vi.advanceTimersByTimeAsync(1000);
+    fetchMock.mockClear();
+
+    window.history.replaceState({ scroll: 1 }, '', '/pricing?utm_source=newsletter');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    await vi.advanceTimersByTimeAsync(1000);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    usage.stop();
+  });
+
+  it("sends the current page's leave when stopped", async () => {
+    const usage = make();
+    await vi.advanceTimersByTimeAsync(1000);
+    fetchMock.mockClear();
+    vi.advanceTimersByTime(2000);
+
+    usage.stop();
+    await vi.advanceTimersByTimeAsync(0);
+
+    const hits = sentBodies(fetchMock).flatMap((b) => b.hits);
+    expect(hits).toEqual([expect.objectContaining({ type: 'page.leave', path: '/pricing?utm_source=newsletter', durationms: 3000 })]);
+  });
+
+  it('runs one tracker per page: a second createUsage warns and returns the first, and stop frees the slot', async () => {
+    const first = make();
+    const second = make();
+    expect(second).toBe(first);
+    expect(silent.warn).toHaveBeenCalledWith(expect.stringContaining('already running'));
+
+    await vi.advanceTimersByTimeAsync(1000);
+    fetchMock.mockClear();
+    window.history.pushState({}, '', '/about');
+    await vi.advanceTimersByTimeAsync(1000);
+    const views = sentBodies(fetchMock).flatMap((b) => b.hits).filter((h) => h.type === 'page.view');
+    expect(views.map((h) => h.path)).toEqual(['/about']);
+
+    first.stop();
+    const third = make();
+    expect(third).not.toBe(first);
+    third.stop();
+
+    // Both stopped: history is ours no longer, and nothing is recorded.
+    fetchMock.mockClear();
+    window.history.pushState({}, '', '/after-stop');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('leaves a history wrapper installed after it in place when stopped', () => {
+    const usage = make({ autoTrack: true });
+    const ours = window.history.pushState;
+    const theirs = function (this: History, ...args: Parameters<History['pushState']>) {
+      return ours.apply(this, args);
+    };
+    window.history.pushState = theirs;
+    usage.stop();
+    expect(window.history.pushState).toBe(theirs);
+    window.history.pushState = History.prototype.pushState;
+  });
+
+  it('never cuts a value through a surrogate pair', async () => {
+    const usage = make({ autoTrack: false, dimensions: { section: 'd'.repeat(255) + '\u{1F600}' } });
+    usage.page({ path: '/' + 'a'.repeat(2046) + '\u{1F600}', title: 't'.repeat(511) + '\u{1F600}' });
+    usage.search('s'.repeat(99) + '\u{1F600}');
+    usage.identify('u'.repeat(127) + '\u{1F600}');
+    usage.page({ path: '/next' });
+    await vi.advanceTimersByTimeAsync(1000);
+
+    const [view, search] = sentBodies(fetchMock).flatMap((b) => b.hits);
+    for (const value of [view!.path, view!.title, (view!.dimensions as Record<string, string>).section, search!.term]) {
+      expect(wellFormed(value as string)).toBe(true);
+    }
+    expect(view!.path).toBe('/' + 'a'.repeat(2046));
+    const later = sentBodies(fetchMock).flatMap((b) => b.hits).at(-1)!;
+    expect(wellFormed(later.userid as string)).toBe(true);
+    usage.stop();
+  });
+
+  it('ignores search(undefined) from untyped code instead of throwing', () => {
+    const usage = make({ autoTrack: false });
+    expect(() => usage.search(undefined as unknown as string)).not.toThrow();
+    usage.stop();
+  });
+
+  it('warns once when the queue overflows and the oldest hits are dropped', async () => {
+    fetchMock.mockRejectedValue(new TypeError('Failed to fetch'));
+    const usage = make({ autoTrack: false });
+    for (let i = 0; i < 60; i++) usage.search(`q${i}`); // 50 go out and fail; 10 wait
+    await vi.advanceTimersByTimeAsync(0);
+    for (let i = 0; i < 300; i++) usage.search(`r${i}`);
+    const overflow = silent.warn.mock.calls.filter(([m]) => String(m).includes('oldest are being dropped'));
+    expect(overflow).toHaveLength(1);
+    usage.stop();
+  });
+
+  it('stores the visitor ID in local storage with a thirteen-month expiry, and drops it once expired', async () => {
+    let clock = Date.UTC(2026, 0, 1);
+    const first = make({ autoTrack: false, now: () => clock });
+    first.consent(true);
+    const stored = JSON.parse(localStorage.getItem('logduck_vid')!) as { id: string; expires: number };
+    expect(stored.expires).toBe(clock + 13 * 30 * 24 * 60 * 60 * 1000);
+    first.stop();
+
+    clock = stored.expires - 1;
+    const second = make({ autoTrack: false, now: () => clock });
+    second.page({ path: '/still' });
+    second.stop();
+
+    clock = stored.expires;
+    const third = make({ autoTrack: false, now: () => clock });
+    third.page({ path: '/expired' });
+    expect(localStorage.getItem('logduck_vid')).toBeNull();
+    third.consent(true);
+    const renewed = JSON.parse(localStorage.getItem('logduck_vid')!) as { id: string };
+    expect(renewed.id).not.toBe(stored.id);
+    await vi.advanceTimersByTimeAsync(1000);
+
+    const hits = sentBodies(fetchMock).flatMap((b) => b.hits);
+    expect(hits.find((h) => h.path === '/still')!.visitorid).toBe(stored.id);
+    expect(hits.find((h) => h.path === '/expired')).not.toHaveProperty('visitorid');
+    third.stop();
+  });
+
+  it('drops a visitor ID stored without an expiry', () => {
+    localStorage.setItem('logduck_vid', 'f'.repeat(32));
+    const usage = make({ autoTrack: false });
+    usage.page();
+    expect(localStorage.getItem('logduck_vid')).toBeNull();
+    usage.stop();
   });
 
   it('stop detaches the listeners and flushes', async () => {

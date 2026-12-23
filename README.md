@@ -234,10 +234,15 @@ const usage = createUsage({ key: 'ld_...' });   // a client key, with your origi
 ```
 
 That records a `page.view` now and on every `pushState`, `replaceState` and
-`popstate`, and a `page.leave` (time on page, scroll depth) when the tab is
-hidden. Hits are batched and sent with `fetch`; a batch that meets a 5xx, a 429
+`popstate` that changes the path or query, and a `page.leave` (time on page,
+scroll depth) when the tab is hidden or `usage.stop()` is called. A navigation
+is recorded on the task after the history call, so the title is the one your
+router sets after navigating. One tracker runs per page: calling `createUsage`
+again before `stop()` (a React StrictMode double effect, a hot reload) warns and
+returns the one already running. Hits are batched and sent with `fetch`; a batch that meets a 5xx, a 429
 or a network failure is kept and retried after `Retry-After` or a growing
-backoff, up to 200 hits in memory. When the tab is hidden, what is queued goes
+backoff, up to 200 hits in memory; past that the oldest are dropped, with one
+warning. When the tab is hidden, what is queued goes
 by `sendBeacon`, which survives navigation but cannot be retried, so hits can
 still be lost when a page closes offline. Hash-only navigations (`#/route`) are
 not tracked automatically.
@@ -260,11 +265,12 @@ A server key is refused.
 | `usage.search(term)` | A site search. Stored only if the environment has search terms switched on; digit runs of six or more are masked on the server |
 | `dimensions`, `usage.setDimensions({...})` | Up to ten lowercase keys describing the page — `dealer`, `section`, `variant` — never an identifier: keys the server reserves, like `email` or `user_id`, are dropped with a warning |
 | `sampleRate: 8` | Send one hit in eight. A power of two up to 1,024, and the environment must allow it (off by default); sent hits carry the rate and the dashboard weights them back |
-| `consent(true)` | The visitor agreed to be recognised across visits: a random visitor ID is minted and kept in local storage, or in a first-party cookie when `cookieDomain` is set (`.example.com` for one visitor across subdomains). `consent(false)` deletes it. Ignored under Global Privacy Control. Stored by the server only once your organization has switched identity collection on in Settings and declared its basis; until then it is stripped and counted |
+| `consent(true)` | The visitor agreed to be recognised across visits: a random visitor ID is minted and kept for thirteen months, in local storage or, when `cookieDomain` is set, in a first-party cookie (`.example.com` for one visitor across subdomains). It is not extended by later visits; once it expires the visitor is anonymous until `consent(true)` is called again. `consent(false)` deletes it. Ignored under Global Privacy Control. Stored by the server only once your organization has switched identity collection on in Settings and declared its basis; until then it is stripped and counted |
 | `host` | The hostname to report, when one key serves several. Defaults to `location.hostname` |
 | `flushIntervalMs` | How long hits wait to be batched. Default 1,000 |
 | `logger` | Anything with a `.warn()` method. Defaults to `console` |
 | `baseUrl` | Override only for a self-hosted deployment |
+| `usage.stop()` | Ends the current page (its `page.leave`), detaches the listeners and sends what is queued |
 | `identify(userId)` | Links later hits to your own user from an authenticated session, and marks them logged in. Needs no consent call and stores nothing on the device, so it works under a contract, legitimate-interest or public-task basis. `identify('')` clears it |
 
 Until `consent(true)` is called, nothing is stored on the visitor's device: no
@@ -276,7 +282,7 @@ and never leaves it. The cookie banner, if your basis is consent, is yours; the
 SDK shows none.
 Without a `document` — server rendering, a worker — `createUsage` returns an
 inert object and every call is a no-op. Paths, referrers and titles over the
-server's limits are cut to fit, and time on page is capped at 24 hours. The
+server's limits are cut to fit (never through a surrogate pair), and time on page is capped at 24 hours. The
 first refusal (a 4xx other than 429) of a session is warned once in the console, so a wrong key or an unlisted origin is visible
 rather than silently counted as nothing. Ad blockers block the API host for
 roughly a fifth to a third of visitors; a first-party collection domain is
