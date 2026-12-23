@@ -12,12 +12,19 @@ All notable changes to this package. The format follows
 - `send(event, { signal })`: an `AbortSignal` cancels the send, including the wait before a retry. Aborting rejects with the signal's reason, even with `throwOnError` off.
 - `LogDuckError.code`: the server's error code from the response body, e.g. `EVENT_CAP_EXCEEDED`.
 - `npm run check:exports` (`@arethetypeswrong/cli`) in CI and before publishing.
-- CI runs weekly as well as on pushes and pull requests.
+- CI runs weekly as well as on pushes and pull requests, on `actions/setup-node` v7. A manual publish run refuses any ref that is not a `v*` tag matching `package.json`.
 
 ### Changed
 - The monthly event cap (429 `EVENT_CAP_EXCEEDED`) is no longer reported as a 60-second rate limit. It is never retried or waited for, its message names the cap and its reset, and `retryAfterMs` is set only when the server sent `Retry-After`.
 - Error messages are the server's own when the response carries one; defaults for 401, 403 and 413 are clearer.
 - The timeout now covers reading the response body as well as the headers.
+- A send never blocks longer than `timeoutMs + maxRetryDelayMs` (40 s by default): the second attempt gets what is left of that budget, and a retry whose wait would not fit is not made. Before, two hanging attempts took 61 s.
+- `timeoutMs: Infinity` (or 0, or anything too long for a timer) means no timeout. Before, it failed every send at once.
+- The API key is trimmed. An empty key, a key with a control character, or a `baseUrl` that is not an absolute https URL (http only for localhost) fails every send locally as a configuration error, instead of as a retried network failure; `validateConfiguration()` reports each.
+- A request body over 64 KiB is refused before sending (413, `PAYLOAD_TOO_LARGE`).
+- A 3xx is not retried.
+- `logduck/usage`: one tracker per page. A second `createUsage` before `stop()` warns and returns the running one.
+- `logduck/usage`: the visitor ID in local storage expires after thirteen months, as the cookie does. An ID stored by an earlier version, which has no expiry, is dropped.
 - `engines` is `>=22`, and CI tests Node 22, 24 and 26. Node 18 and 20 are past end of life.
 - Dev tooling: vitest 5, jsdom 31, tsup 9, TypeScript 6.
 
@@ -28,7 +35,13 @@ All notable changes to this package. The format follows
 - `logduck/usage`: a batch that meets a 5xx, a 429 or a network failure is kept and retried after `Retry-After` or a backoff, instead of being lost.
 - `logduck/usage`: batches stay under the server's 64 KiB body cap; a 413 splits the batch, and a hit refused on its own is dropped with a warning.
 - `logduck/usage`: dimension keys the server reserves for identifiers (`email`, `user_id` and others) are dropped with a warning. Before, one such key made the server refuse every hit.
-- `logduck/usage`: path, referrer, title and host are cut to the server's limits, and time on page is capped at 24 hours. Before, such hits were silently discarded.
+- `logduck/usage`: path, referrer, title and host are cut to the server's limits, and time on page is capped at 24 hours. Before, such hits were silently discarded. Cuts never split a surrogate pair.
+- A 2xx whose body is not a JSON object fails with a warning instead of resolving to `null` silently.
+- `logduck/usage`: an SPA view carries the title the router sets after navigating, not the previous page's.
+- `logduck/usage`: a `replaceState` or `popstate` that leaves the URL unchanged is not a navigation, also after `page({ path })` reported a custom path.
+- `logduck/usage`: `stop()` sends the current page's `page.leave`.
+- `logduck/usage`: `search(undefined)` is ignored instead of throwing, and dropping hits from a full queue is warned once.
+- README: the pino example keeps the error a failed send attaches.
 
 ## [2.2.0] - 2026-10-24
 - `logduck/usage`: `consent()` and `identify()`, the client half of consented site analytics.
@@ -51,7 +64,7 @@ All notable changes to this package. The format follows
 ## [1.0.0] - 2026-08-02
 - First release: `LogDuckClient` for `POST /v1/events`.
 
-[Unreleased]: https://github.com/Log-Duck/logduck-js/compare/v2.2.0...HEAD
+[1.1.0]: https://github.com/Log-Duck/logduck-js/releases/tag/v1.1.0
 [2.2.0]: https://github.com/Log-Duck/logduck-js/compare/v2.1.2...v2.2.0
 [2.1.2]: https://github.com/Log-Duck/logduck-js/compare/v2.1.1...v2.1.2
 [2.1.1]: https://github.com/Log-Duck/logduck-js/compare/v2.1.0...v2.1.1
