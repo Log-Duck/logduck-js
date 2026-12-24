@@ -4,9 +4,9 @@ All notable changes to this package. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the package uses
 [Semantic Versioning](https://semver.org/).
 
-## [1.1.0] - 2026-12-23
+## [0.1.0] - 2026-12-23
 
-1.1.0 starts the version line LogDuck launches with. The earlier 2.x releases were pre-launch and are being retired from the registry; their history is kept below.
+The first beta. Until 1.1.0, a new minor version may contain breaking changes; this file lists them. The higher-numbered releases below came before it. They were pre-launch and are being retired from the registry, and their numbers can't be reused.
 
 ### Added
 - `send(event, { signal })`: an `AbortSignal` cancels the send, including the wait before a retry. Aborting rejects with the signal's reason, even with `throwOnError` off.
@@ -44,32 +44,25 @@ All notable changes to this package. The format follows
 - `logduck/usage`: `search(undefined)` is ignored instead of throwing, and dropping hits from a full queue is warned once.
 - README: the pino example keeps the error a failed send attaches.
 
-## [2.2.0] - 2026-10-24
+## 2.2.0 - 2026-10-24
 - `logduck/usage`: `consent()` and `identify()`, the client half of consented site analytics.
 
-## [2.1.2] - 2026-10-21
+## 2.1.2 - 2026-10-21
 - `logduck/usage`: nothing stored on the device; sessions are joined on the server.
 
-## [2.1.1] - 2026-10-18
+## 2.1.1 - 2026-10-18
 - `logduck/usage`: time on page and scroll depth are recorded without `autoTrack`.
 
-## [2.1.0] - 2026-10-15
+## 2.1.0 - 2026-10-15
 - `logduck/usage`: anonymous page views, 404s and site searches for the Site tab.
 
-## [2.0.0] - 2026-08-04
+## 2.0.0 - 2026-08-04
 - **Breaking:** flat CloudEvents wire names (`sessionid`), and a `message` field used as the push notification body.
 
-## [1.0.1] - 2026-08-02
+## 1.0.1 - 2026-08-02
 - README rewritten.
 
-## [1.0.0] - 2026-08-02
+## 1.0.0 - 2026-08-02
 - First release: `LogDuckClient` for `POST /v1/events`.
 
-[1.1.0]: https://github.com/Log-Duck/logduck-js/releases/tag/v1.1.0
-[2.2.0]: https://github.com/Log-Duck/logduck-js/compare/v2.1.2...v2.2.0
-[2.1.2]: https://github.com/Log-Duck/logduck-js/compare/v2.1.1...v2.1.2
-[2.1.1]: https://github.com/Log-Duck/logduck-js/compare/v2.1.0...v2.1.1
-[2.1.0]: https://github.com/Log-Duck/logduck-js/compare/v2.0.0...v2.1.0
-[2.0.0]: https://github.com/Log-Duck/logduck-js/compare/v1.0.1...v2.0.0
-[1.0.1]: https://github.com/Log-Duck/logduck-js/compare/v1.0.0...v1.0.1
-[1.0.0]: https://github.com/Log-Duck/logduck-js/releases/tag/v1.0.0
+[0.1.0]: https://github.com/Log-Duck/logduck-js/releases/tag/v0.1.0

@@ -69,7 +69,7 @@ jobs:
         run: |
           pkg=$(node -p "require('./package.json').version")
 
-          # A manual run too must be started on a v* tag (gh workflow run publish.yml --ref v1.1.0):
+          # A manual run too must be started on a v* tag (gh workflow run publish.yml --ref vX.Y.Z):
           # from a branch it would publish whatever that branch holds, with no tag to match.
           if [[ "${{ github.ref_type }}" != "tag" || "$GITHUB_REF_NAME" != v* ]]; then
             echo "::error::Publishing runs only on a v* tag; this run is on ${{ github.ref_type }} '$GITHUB_REF_NAME'."
@@ -113,6 +113,6 @@ jobs:
       # generating it anyway, and if a future npm rejects the combination the
       # run fails loudly rather than quietly shipping without attestation.
       - name: Publish
-        # --tag latest is explicit because 1.1.0 is numbered below the retired 2.x
-        # releases, and npm will not implicitly move `latest` to a lower version.
+        # --tag latest is explicit because 0.1.0 is numbered below the retired 1.x and
+        # 2.x releases, and npm will not implicitly move `latest` to a lower version.
         run: npm publish --provenance --access public --tag latest

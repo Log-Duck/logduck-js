@@ -7,6 +7,9 @@ Tested on Node 22, 24 and 26 and in the browser. It uses only `fetch`, so Deno,
 Bun and Cloudflare Workers should work too, but they are not tested. No runtime
 dependencies.
 
+> **Beta.** The API may still change: until 1.1.0, a new minor version may contain
+> breaking changes. The [changelog](https://github.com/Log-Duck/logduck-js/blob/main/CHANGELOG.md) lists them.
+
 In a browser, use a **client key** created in the dashboard with your site's
 origins listed. A server key sent from a web page is refused with a 403.
 
