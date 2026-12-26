@@ -47,3 +47,6 @@ jobs:
       # does under node16 (from CJS and from ESM) and bundler resolution. A wrong `types` condition in the exports map compiles fine
       # here and only breaks a consumer.
       - run: npm run check:exports
+
+      # The script tag loads this file from the package.
+      - run: tar -tzf "$(npm pack --silent | tail -n 1)" | grep -x package/dist/usage.global.js

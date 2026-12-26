@@ -1,5 +1,5 @@
 import { LogDuckError } from './errors.js';
-import { DEFAULT_BASE_URL, parseRetryAfter, randomId, utf8Length, VERSION } from './shared.js';
+import { DEFAULT_BASE_URL, isUsableBaseUrl, parseRetryAfter, randomId, utf8Length, VERSION } from './shared.js';
 import type {
   LogDuckEvent,
   LogDuckLogger,
@@ -40,7 +40,7 @@ const LIMITS = {
   subject: 500,
   sessionId: 256,
   message: 500,
-  emoji: 10,
+  emoji: 32,
   userId: 128,
 } as const;
 
@@ -80,9 +80,9 @@ export class LogDuckClient {
 
   constructor(options: LogDuckOptions) {
     this.apiKey = typeof options.apiKey === 'string' ? options.apiKey.trim() : '';
-    // A control character (a pasted newline, a tab) cannot go in a header: fetch would throw
-    // it as a network failure and retry it. It is a configuration error instead.
-    this.apiKeyValid = this.apiKey !== '' && !/[\u0000-\u001f\u007f]/.test(this.apiKey);
+    // Only printable ASCII goes in a header everywhere: fetch would throw on anything else, and
+    // that would be retried as a network failure. It is a configuration error instead.
+    this.apiKeyValid = /^[ -~]+$/.test(this.apiKey);
     this.source = options.source ?? '';
     this.userId = options.userId;
     this.throwOnError = options.throwOnError ?? false;
@@ -175,7 +175,7 @@ export class LogDuckClient {
       if (validationError) {
         return this.fail(new LogDuckError(validationError, { status: 400 }), validationError);
       }
-      body = JSON.stringify({
+      body = JSON.stringify(withoutNulls({
         type: event.type,
         source: this.source,
         subject: event.subject,
@@ -195,13 +195,13 @@ export class LogDuckClient {
         usercity: event.userCity,
         userlat: coordinate(event.userLatitude),
         userlon: coordinate(event.userLongitude),
-      });
+      }));
     } catch (cause) {
       // A circular or BigInt-holding `data`, or an invalid Date. With
       // throwOnError off nothing may escape as an exception.
       if (cause instanceof LogDuckError) throw cause;
       const message = `could not serialise the event: ${describe(cause)}`;
-      return this.fail(new LogDuckError(message, { cause }), `LogDuck event failed: ${message}`);
+      return this.fail(new LogDuckError(message, { status: 400, cause }), `LogDuck event failed: ${message}`);
     }
 
     const bodyBytes = utf8Length(body);
@@ -375,7 +375,8 @@ export class LogDuckClient {
           'Content-Type': 'application/json',
           'X-API-Key': this.apiKey,
           'Idempotency-Key': idempotencyKey,
-          'User-Agent': `LogDuck-JS/${VERSION}`,
+          // A browser's own says which browser and device this is, and Safari lets it be replaced.
+          ...(globalThis.navigator?.userAgent?.startsWith('Mozilla/') ? {} : { 'User-Agent': `LogDuck-JS/${VERSION}` }),
         },
         // undefined-valued keys dropped out in JSON.stringify, which is what
         // the API expects for an omitted optional field.
@@ -413,18 +414,16 @@ export class LogDuckClient {
     if (!this.baseUrlValid) return 'baseUrl is not an absolute https URL (http only for localhost)';
     // Lengths are UTF-16 code units, as the server's own string length is.
     for (const field of ['subject', 'sessionId', 'message', 'emoji', 'userId'] as const) {
-      const value: unknown = event[field];
-      if (value === null) return `${field} must be a string`;
-      const problem = textProblem(field, value, LIMITS[field]);
+      const problem = textProblem(field, event[field], LIMITS[field]);
       if (problem) return problem;
     }
-    if (event.userId === undefined) {
+    if (event.userId == null) {
       const problem = textProblem('userId', this.userId, LIMITS.userId);
       if (problem) return `default ${problem}`;
     }
     const location = locationProblem(event);
     if (location) return location;
-    if (event.data !== undefined) {
+    if (event.data != null) {
       const bytes = utf8Length(JSON.stringify(event.data) ?? '');
       if (bytes > DATA_BYTES_MAX) return `data exceeds ${DATA_BYTES_MAX} bytes as JSON (${bytes})`;
     }
@@ -444,6 +443,11 @@ export class LogDuckClient {
   }
 }
 
+/** A field an untyped caller set to null is a field left out: the server refuses a null. */
+function withoutNulls(fields: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== null));
+}
+
 /** Why an optional text field cannot be sent, or null. */
 function textProblem(field: string, value: unknown, max: number): string | null {
   if (value === undefined || value === null) return null;
@@ -457,25 +461,25 @@ function locationProblem(event: LogDuckEvent): string | null {
   const { userIp, userCountry, userRegion, userCity, userLatitude, userLongitude }: Record<string, unknown> = { ...event };
 
   // The format is left to the server, since there is no parser for it here.
-  if (userIp !== undefined) {
+  if (userIp != null) {
     if (typeof userIp !== 'string') return 'userIp must be a string';
     if (!userIp.trim()) return 'userIp must not be blank; leave it out instead';
   }
-  if (userCountry !== undefined && (typeof userCountry !== 'string' || !COUNTRY_PATTERN.test(userCountry))) {
+  if (userCountry != null && (typeof userCountry !== 'string' || !COUNTRY_PATTERN.test(userCountry))) {
     return 'userCountry must be a two-letter ISO 3166-1 code, e.g. "NO"';
   }
   for (const [field, name] of [['userRegion', userRegion], ['userCity', userCity]] as const) {
-    if (name === undefined) continue;
+    if (name == null) continue;
     if (typeof name !== 'string') return `${field} must be a string`;
     if (!VISIBLE_CHARACTER.test(name)) return `${field} must not be blank; leave it out instead`;
     if (name.trim().length > PLACE_NAME_MAX) return `${field} exceeds ${PLACE_NAME_MAX} characters`;
-    if (userCountry === undefined) return `userCountry is required with ${field}`;
+    if (userCountry == null) return `userCountry is required with ${field}`;
   }
-  if ((userLatitude === undefined) !== (userLongitude === undefined)) {
+  if ((userLatitude == null) !== (userLongitude == null)) {
     return 'userLatitude and userLongitude must be set together';
   }
   for (const [field, degrees, max] of [['userLatitude', userLatitude, 90], ['userLongitude', userLongitude, 180]] as const) {
-    if (degrees === undefined) continue;
+    if (degrees == null) continue;
     // Written so that NaN fails too.
     if (typeof degrees !== 'number' || !(Math.abs(degrees) <= max)) return `${field} must be a number between -${max} and ${max}`;
   }
@@ -533,21 +537,6 @@ function attempts(count: number): string {
 /** A usable timer length, or undefined for none: infinite, non-positive, or too long for a timer. */
 function asLimit(ms: number): number | undefined {
   return Number.isFinite(ms) && ms > 0 && ms <= TIMER_MAX_MS ? ms : undefined;
-}
-
-const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
-
-/** An absolute https URL with a host; plain http only for a loopback host. */
-function isUsableBaseUrl(baseUrl: string): boolean {
-  let url: URL;
-  try {
-    url = new URL(baseUrl);
-  } catch {
-    return false;
-  }
-  if (!url.hostname) return false;
-  if (url.protocol === 'https:') return true;
-  return url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname);
 }
 
 function describe(cause: unknown): string {

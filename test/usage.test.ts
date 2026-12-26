@@ -159,7 +159,7 @@ describe('createUsage', () => {
     const [body] = sentBodies(fetchMock);
     expect(body!.hits.map((h) => h.type)).toEqual(['page.leave', 'page.view']);
     expect(body!.hits[0]).toMatchObject({ path: '/pricing?utm_source=newsletter', durationms: 5000 });
-    expect(body!.hits[1]).toMatchObject({ path: '/docs', referrer: 'http://localhost:3000/pricing?utm_source=newsletter' });
+    expect(body!.hits[1]).toMatchObject({ path: '/docs', referrer: 'http://localhost:3000/pricing' });
 
     // Same URL again is not a navigation.
     fetchMock.mockClear();
@@ -679,6 +679,151 @@ describe('createUsage', () => {
     expect(hits.find((h) => h.path === '/still')!.visitorid).toBe(stored.id);
     expect(hits.find((h) => h.path === '/expired')).not.toHaveProperty('visitorid');
     third.stop();
+  });
+
+  /** Everything sent so far, by fetch and by beacon. */
+  const allHits = (): Record<string, unknown>[] => [
+    ...sentBodies(fetchMock).flatMap((body) => body.hits),
+    ...beacon.mock.calls.flatMap(([, body]) => (JSON.parse(body as string) as Sent).hits),
+  ];
+  const layout = (scrollY: number, scrollHeight: number): void => {
+    Object.defineProperty(window, 'innerHeight', { value: 500, configurable: true });
+    Object.defineProperty(window, 'scrollY', { value: scrollY, configurable: true });
+    Object.defineProperty(document.documentElement, 'scrollHeight', { value: scrollHeight, configurable: true });
+  };
+  const storageEvent = (): void => {
+    window.dispatchEvent(new StorageEvent('storage', { key: 'logduck_vid' }));
+  };
+
+  it('sends no query or fragment as the next referrer, since they can hold a token', async () => {
+    window.history.replaceState({}, '', '/callback?code=SECRET#access_token=SECRET');
+    make();
+    window.history.pushState({}, '', '/home');
+    await vi.advanceTimersByTimeAsync(1000);
+    const home = allHits().find((hit) => hit.path === '/home');
+    expect(home!.referrer).toBe('http://localhost:3000/callback');
+  });
+
+  it('measures scroll depth against the rendered page, not the empty one it started as', async () => {
+    layout(0, 500);
+    const usage = make();
+    layout(0, 2000); // Rendered after the view was recorded; never scrolled.
+    window.history.pushState({}, '', '/two');
+    await vi.advanceTimersByTimeAsync(0);
+    layout(500, 2000);
+    window.dispatchEvent(new Event('scroll'));
+    layout(0, 2000); // Back at the top: the furthest pixel counts.
+    usage.stop();
+    const leaves = allHits().filter((hit) => hit.type === 'page.leave');
+    expect(leaves.map((hit) => hit.maxscrollpct)).toEqual([25, 50]);
+  });
+
+  it('takes a withdrawn visitor ID off hits that wait, split halves and a failed batch included', async () => {
+    let refuse!: (response: Response) => void;
+    fetchMock.mockReturnValueOnce(new Promise<Response>((resolve) => (refuse = resolve)));
+    const usage = make({ autoTrack: false });
+    usage.consent(true);
+    usage.search('in flight');
+    usage.flush();
+    usage.search('queued');
+    usage.consent(false);
+    refuse(ok(503));
+    await vi.advanceTimersByTimeAsync(5000);
+    const later = sentBodies(fetchMock).slice(1).flatMap((body) => body.hits);
+    expect(later.map((hit) => hit.term)).toEqual(['in flight', 'queued']);
+    for (const hit of later) expect(hit).not.toHaveProperty('visitorid');
+  });
+
+  it("follows another tab's withdrawal, and shares its ID instead of minting a second", async () => {
+    const usage = make({ autoTrack: false });
+    localStorage.setItem('logduck_vid', JSON.stringify({ id: 'othertab', expires: Date.now() + 1000_000 }));
+    usage.consent(true);
+    usage.search('one');
+    usage.flush();
+    usage.search('two');
+    localStorage.removeItem('logduck_vid');
+    storageEvent();
+    usage.flush();
+    await vi.advanceTimersByTimeAsync(1000);
+    const [one, two] = allHits();
+    expect(one!.visitorid).toBe('othertab');
+    expect(two).not.toHaveProperty('visitorid');
+  });
+
+  it('reads the cookie again when the page is shown', async () => {
+    const usage = make({ autoTrack: false, cookieDomain: 'localhost' });
+    usage.consent(true);
+    document.cookie = 'logduck_vid=; Max-Age=0; Path=/; Domain=localhost';
+    document.dispatchEvent(new Event('visibilitychange'));
+    usage.search('after');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(allHits()[0]).not.toHaveProperty('visitorid');
+  });
+
+  it('keeps an ID the browser refused to store for this page', async () => {
+    const setItem = vi.spyOn(localStorage, 'setItem').mockImplementation(() => {
+      throw new Error('denied');
+    });
+    const usage = make({ autoTrack: false });
+    usage.consent(true);
+    document.dispatchEvent(new Event('visibilitychange'));
+    usage.search('after');
+    await vi.advanceTimersByTimeAsync(1000);
+    setItem.mockRestore();
+    expect(allHits()[0]!.visitorid).toMatch(/^[0-9a-f]{32}$/);
+  });
+
+  it('a 404 keeps the referrer the page came with, not itself', async () => {
+    const usage = make();
+    usage.notFound();
+    await vi.advanceTimersByTimeAsync(1000);
+    const hit = allHits().find((each) => each.type === 'page.notfound');
+    expect(hit!.referrer).toBe('https://news.ycombinator.com/');
+  });
+
+  it('records a view when Back or Forward restores the page', async () => {
+    make();
+    await vi.advanceTimersByTimeAsync(1000);
+    const shown = (persisted: boolean): void => {
+      window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted }));
+    };
+    shown(false);
+    shown(true);
+    await vi.advanceTimersByTimeAsync(1000);
+    const views = allHits().filter((hit) => hit.type === 'page.view');
+    expect(views).toHaveLength(2);
+    expect(views[1]!.referrer).toBe('https://news.ycombinator.com/');
+  });
+
+  it('falls back to fetch where there is no sendBeacon', async () => {
+    Object.defineProperty(navigator, 'sendBeacon', { value: undefined, configurable: true });
+    make();
+    window.dispatchEvent(new Event('pagehide'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(allHits().map((hit) => hit.type)).toEqual(['page.view', 'page.leave']);
+  });
+
+  it.each(['http://api.test', 'not a url'])('records nothing over %s, and says why', async (baseUrl) => {
+    make({ baseUrl }).page();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(silent.warn).toHaveBeenCalledWith(expect.stringContaining('baseUrl'));
+  });
+
+  it('says once when sends keep failing', async () => {
+    fetchMock.mockRejectedValue(new Error('offline'));
+    make();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(silent.warn).toHaveBeenCalledTimes(1);
+    expect(silent.warn).toHaveBeenCalledWith(expect.stringContaining('three times in a row'));
+  });
+
+  it('takes a location for a path and a number for a user ID from untyped code', async () => {
+    const usage = make({ autoTrack: false });
+    usage.identify(42 as never);
+    usage.page({ path: window.location as never });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(allHits()[0]).toMatchObject({ path: 'http://localhost:3000/pricing?utm_source=newsletter', userid: '42' });
   });
 
   it('stop detaches the listeners and flushes', async () => {

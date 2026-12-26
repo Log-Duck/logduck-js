@@ -93,8 +93,8 @@ export interface LogDuckLogger {
 export interface LogDuckOptions {
   /**
    * Your LogDuck API key (required). Must start with `ld_`. Surrounding
-   * whitespace is trimmed; a key that is then empty or holds a control
-   * character is a configuration error, and every send fails locally.
+   * whitespace is trimmed; a key that is then empty or holds anything but
+   * printable ASCII is a configuration error, and every send fails locally.
    */
   apiKey: string;
   /**

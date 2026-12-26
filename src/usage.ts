@@ -1,5 +1,5 @@
 import { isPowerOfTwo, sampleKeeps } from './sampling.js';
-import { DEFAULT_BASE_URL, parseRetryAfter, randomId, utf8Length, VERSION } from './shared.js';
+import { DEFAULT_BASE_URL, isUsableBaseUrl, parseRetryAfter, randomId, utf8Length, VERSION } from './shared.js';
 import type { LogDuckLogger } from './types.js';
 
 /** The server accepts at most this many hits per request. */
@@ -24,6 +24,8 @@ const DURATION_MAX_MS = 86_400_000;
 /** Least wait after a 429, a 5xx or a network failure; doubled on each failure in a row. */
 const RETRY_INITIAL_MS = 2_000;
 const RETRY_MAX_MS = 5 * 60_000;
+/** The wait after the third failure in a row, when the console is told. */
+const RETRY_WARN_MS = 4 * RETRY_INITIAL_MS;
 /** Longest delay a timer can hold; anything longer fires at once. */
 const TIMER_MAX_MS = 2 ** 31 - 1;
 
@@ -44,7 +46,11 @@ const RESERVED_DIMENSION_KEYS = new Set([
 export interface UsageOptions {
   /** A **client** key (`ld_...`), created for this site in the dashboard with its origins listed. */
   key: string;
-  /** API base URL. Override only for a self-hosted deployment or in tests. */
+  /**
+   * API base URL. Override only for a self-hosted deployment or in tests. Must be an absolute
+   * `https` URL; plain `http` is accepted only for `localhost`, `127.0.0.1` and `[::1]`. With
+   * anything else nothing is recorded, and a warning says so.
+   */
   baseUrl?: string;
   /**
    * Record a `page.view` on creation and on every `history.pushState`, `replaceState` and
@@ -107,7 +113,7 @@ export interface Usage {
   /**
    * Records that the visitor consented to being recognised across visits. Mints a random
    * visitor ID, stores it in a first-party cookie or local storage, and attaches it to every
-   * later hit; `consent(false)` deletes it and stops. Ignored, with one warning, when the
+   * later hit; `consent(false)` deletes it, takes it off the hits not yet sent, and stops. Ignored, with one warning, when the
    * browser sends the Global Privacy Control signal - that is a binding opt-out. The server
    * stores the ID only when the organization has switched identity collection on in the
    * dashboard and declared its basis; until then every identifier is stripped and counted.
@@ -163,7 +169,9 @@ const VISITOR_MAX_AGE_S = 13 * 30 * 24 * 60 * 60; // thirteen months, the French
  * Cuts `text` to at most `max` UTF-16 code units without splitting a surrogate pair: a lone
  * high surrogate left at the end is not well-formed text.
  */
-function cut(text: string, max: number): string {
+function cut(value: unknown, max: number): string {
+  // Untyped code passes `location` for a path.
+  const text = String(value);
   if (text.length <= max) return text;
   const last = text.charCodeAt(max - 1);
   return text.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max);
@@ -171,7 +179,8 @@ function cut(text: string, max: number): string {
 
 /** Trimmed and cut to the server's limit; undefined when nothing is left. */
 function cleanUserId(id: unknown): string | undefined {
-  return (typeof id === 'string' && cut(id.trim(), 128)) || undefined;
+  // Untyped code passes a database key as a number.
+  return ((typeof id === 'string' || typeof id === 'number') && cut(String(id).trim(), 128)) || undefined;
 }
 
 function gpcSignalled(): boolean {
@@ -266,7 +275,12 @@ export function createUsage(options: UsageOptions): Usage {
     warn('a tracker is already running on this page; returning it. Call stop() on it before creating another');
     return active;
   }
-  const url = `${(options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, '')}/v1/usage`;
+  const baseUrl = (options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, '');
+  if (!isUsableBaseUrl(baseUrl)) {
+    warn('baseUrl is not an absolute https URL (http only for localhost); nothing is recorded');
+    return inert();
+  }
+  const url = `${baseUrl}/v1/usage`;
   const fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
 
   // Trimmed, as the events client does: a pasted newline would get every hit refused.
@@ -285,6 +299,8 @@ export function createUsage(options: UsageOptions): Usage {
   // Identity (consented mode). Nothing is stored until consent(true); an ID stored on an
   // earlier visit is reused, unless GPC is now on - the signal wins over an old consent.
   let visitorId: string | undefined = gpcSignalled() ? undefined : readVisitorId();
+  // False when the browser refused to store the ID: it then lives for this page only.
+  let visitorStored = visitorId !== undefined;
   let userId = cleanUserId(options.userId);
   let warnedGpc = false;
   const queue: Hit[] = [];
@@ -294,14 +310,17 @@ export function createUsage(options: UsageOptions): Usage {
   // Set while a failed batch waits to be retried; nothing is sent by fetch until it fires.
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let backoffMs = 0;
-  let inFlight = false;
+  // The hits of the request under way; empty when there is none.
+  let sending: Hit[] = [];
   let warnedOnce = false;
   let warnedOverflow = false;
+  let warnedFailing = false;
   let stopped = false;
 
   // The page in progress, for page.leave.
   let currentPath: string | undefined;
   let currentHref: string | undefined;
+  let currentReferrer: string | undefined;
   // The location (path and query) when the last view was recorded. Kept apart from currentPath,
   // which may be a path the caller reported, so a history call that leaves the URL as it was is
   // never taken for a navigation.
@@ -309,7 +328,9 @@ export function createUsage(options: UsageOptions): Usage {
   // A history change waiting to be looked at; see onNavigate.
   let navTimer: ReturnType<typeof setTimeout> | undefined;
   let viewStartedAt = Date.now();
-  let maxScroll = 0;
+  // The furthest pixel shown and the tallest the page has been, for scroll depth.
+  let shownTo = 0;
+  let pageHeight = 0;
   let leaveSent = false;
 
   function hostname(): string | undefined {
@@ -358,8 +379,8 @@ export function createUsage(options: UsageOptions): Usage {
     }
     if (reason === 'hide') {
       for (let batch = takeBatch(); batch; batch = takeBatch()) {
-        if (!navigator.sendBeacon(url, batch.body)) {
-          // Refused (too large or too many queued): leave it to fetch.
+        if (!navigator.sendBeacon?.(url, batch.body)) {
+          // Refused (too large or too many queued), or not there at all: leave it to fetch.
           splits.unshift(batch.hits);
           break;
         }
@@ -393,10 +414,10 @@ export function createUsage(options: UsageOptions): Usage {
   }
 
   function pump(): void {
-    if (inFlight || retryTimer) return;
+    if (sending.length > 0 || retryTimer) return;
     const batch = takeBatch();
     if (!batch) return;
-    inFlight = true;
+    sending = batch.hits;
     fetchImpl(url, { method: 'POST', body: batch.body, keepalive: true, credentials: 'omit', redirect: 'manual', headers: { 'Content-Type': 'text/plain' } })
       .then(
         (response) => {
@@ -420,7 +441,7 @@ export function createUsage(options: UsageOptions): Usage {
         () => retryLater(batch.hits, undefined)
       )
       .finally(() => {
-        inFlight = false;
+        sending = [];
         pump();
       });
   }
@@ -444,6 +465,10 @@ export function createUsage(options: UsageOptions): Usage {
     queue.unshift(...hits);
     trimQueue();
     backoffMs = backoffMs ? Math.min(backoffMs * 2, RETRY_MAX_MS) : RETRY_INITIAL_MS;
+    if (backoffMs >= RETRY_WARN_MS && !warnedFailing) {
+      warnedFailing = true;
+      warn('hits could not be sent three times in a row; keeping them and trying again');
+    }
     retryTimer = setTimeout(() => {
       retryTimer = undefined;
       pump();
@@ -466,43 +491,66 @@ export function createUsage(options: UsageOptions): Usage {
       path: currentPath,
       host: hostname(),
       durationms: Math.max(0, Date.now() - viewStartedAt),
-      maxscrollpct: Math.round(maxScroll),
+      maxscrollpct: pageHeight ? Math.min(100, Math.round((shownTo / pageHeight) * 100)) : 0,
     });
   }
 
-  function view(type: 'page.view' | 'page.notfound', pageOptions?: PageOptions): void {
+  /** `again`: the page already showing is recorded once more, so it did not refer to itself. */
+  function view(type: 'page.view' | 'page.notfound', pageOptions?: PageOptions, again = false): void {
     const path = pathOf(pageOptions);
-    const referrer = pageOptions?.referrer ?? (currentHref ?? (document.referrer || undefined));
+    const referrer = pageOptions?.referrer ?? (again ? currentReferrer : (currentHref ?? document.referrer));
     enqueue({ type, path, host: hostname(), referrer: referrer || undefined, title: pageOptions?.title ?? (document.title || undefined) });
     currentPath = path;
     lastLocation = locationPath();
-    currentHref = location.href;
+    currentReferrer = referrer;
+    // Without the query and the fragment, which can hold a login token.
+    currentHref = location.origin + location.pathname;
     viewStartedAt = Date.now();
-    maxScroll = scrollPercent();
+    // Not measured yet: the page may not have rendered, and would read as shown to the end.
+    shownTo = 0;
+    pageHeight = 0;
     leaveSent = false;
   }
 
-  function scrollPercent(): number {
-    const doc = document.documentElement;
-    const total = Math.max(doc.scrollHeight, document.body?.scrollHeight ?? 0);
-    if (!total) return 0;
-    return Math.min(100, ((window.scrollY + window.innerHeight) / total) * 100);
+  /** Run on every scroll and just before a page is left. */
+  function measure(): void {
+    shownTo = Math.max(shownTo, window.scrollY + window.innerHeight);
+    pageHeight = Math.max(pageHeight, document.documentElement.scrollHeight, document.body?.scrollHeight ?? 0);
   }
 
-  const onScroll = (): void => {
-    maxScroll = Math.max(maxScroll, scrollPercent());
+  /** Consent withdrawn: the ID goes from every hit not yet delivered too, a failed batch's included. */
+  function forgetVisitor(): void {
+    visitorId = undefined;
+    for (const hit of [...queue, ...splits.flat(), ...sending]) delete hit.visitorid;
+  }
+
+  /** Follows what another tab granted or withdrew. */
+  function syncVisitor(): void {
+    if (visitorId && !visitorStored) return;
+    const stored = gpcSignalled() ? undefined : readVisitorId();
+    if (visitorId && !stored) forgetVisitor();
+    visitorId = stored;
+    visitorStored = stored !== undefined;
+  }
+
+  const onStorage = (event: StorageEvent): void => {
+    if (event.key === VISITOR_KEY || event.key === null) syncVisitor();
   };
   const onHide = (): void => {
     if (document.visibilityState === 'hidden') {
+      measure();
       leave();
       flush('hide');
     } else {
       // Back from the background: the dwell that follows is a new segment of the same page.
       viewStartedAt = Date.now();
       leaveSent = false;
+      // A cookie announces no change, so it is read again here.
+      syncVisitor();
     }
   };
   const onPageHide = (): void => {
+    measure();
     leave();
     flush('hide');
   };
@@ -511,6 +559,7 @@ export function createUsage(options: UsageOptions): Usage {
   // task (a push then a replace) are one navigation.
   const onNavigate = (): void => {
     if (navTimer || stopped) return;
+    measure(); // While the page being left is still the one shown.
     navTimer = setTimeout(() => {
       navTimer = undefined;
       if (stopped || locationPath() === lastLocation) return;
@@ -519,16 +568,23 @@ export function createUsage(options: UsageOptions): Usage {
     }, 0);
   };
 
+  // Back or Forward can bring the page back as it was, without loading it.
+  const onPageShow = (event: PageTransitionEvent): void => {
+    if (event.persisted) view('page.view', undefined, true);
+  };
+
   // Dwell and scroll belong to every integration: autoTrack only decides who notices a
   // navigation, not whether a page that is left reports how long it was read.
   const restore: (() => void)[] = [];
-  window.addEventListener('scroll', onScroll, { passive: true });
+  window.addEventListener('scroll', measure, { passive: true });
   document.addEventListener('visibilitychange', onHide);
   window.addEventListener('pagehide', onPageHide);
+  window.addEventListener('storage', onStorage);
   restore.push(() => {
-    window.removeEventListener('scroll', onScroll);
+    window.removeEventListener('scroll', measure);
     document.removeEventListener('visibilitychange', onHide);
     window.removeEventListener('pagehide', onPageHide);
+    window.removeEventListener('storage', onStorage);
   });
   if (options.autoTrack ?? true) {
     const history = window.history;
@@ -547,19 +603,25 @@ export function createUsage(options: UsageOptions): Usage {
       });
     }
     window.addEventListener('popstate', onNavigate);
-    restore.push(() => window.removeEventListener('popstate', onNavigate));
+    window.addEventListener('pageshow', onPageShow);
+    restore.push(() => {
+      window.removeEventListener('popstate', onNavigate);
+      window.removeEventListener('pageshow', onPageShow);
+    });
     view('page.view');
   }
 
   // A page reported by the caller ends the one in progress, as a noticed navigation does.
   const usage: Usage = {
     page: (pageOptions) => {
+      measure();
       leave();
       view('page.view', pageOptions);
     },
     notFound: (pageOptions) => {
+      measure();
       leave();
-      view('page.notfound', pageOptions);
+      view('page.notfound', pageOptions, locationPath() === lastLocation);
     },
     search: (term, pageOptions) => {
       const trimmed = typeof term === 'string' ? term.trim() : '';
@@ -571,7 +633,7 @@ export function createUsage(options: UsageOptions): Usage {
     },
     consent: (granted) => {
       if (!granted) {
-        visitorId = undefined;
+        forgetVisitor();
         clearVisitorId(options.cookieDomain);
         return;
       }
@@ -580,10 +642,12 @@ export function createUsage(options: UsageOptions): Usage {
         warnedGpc = true;
         return;
       }
+      visitorId ??= readVisitorId(); // Another tab may have asked first.
       if (!visitorId) {
         visitorId = randomId();
         writeVisitorId(visitorId, options.cookieDomain);
       }
+      visitorStored = readVisitorId() === visitorId;
     },
     identify: (id) => {
       userId = cleanUserId(id);
@@ -600,6 +664,7 @@ export function createUsage(options: UsageOptions): Usage {
         navTimer = undefined;
       }
       // The page in progress ends here: its time on page and scroll depth are sent too.
+      measure();
       leave();
       flush('manual');
       stopped = true;

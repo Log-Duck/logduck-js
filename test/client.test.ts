@@ -10,7 +10,7 @@ function accepted(): Response {
 }
 
 function rateLimited(retryAfter?: string): Response {
-  return new Response(JSON.stringify({ error: 'Rate limit exceeded' }), {
+  return new Response(JSON.stringify({ error: { code: 'RATE_LIMIT_ERROR', message: 'Rate limit exceeded' } }), {
     status: 429,
     headers: retryAfter ? { 'Retry-After': retryAfter } : {},
   });
@@ -137,7 +137,7 @@ describe('LogDuckClient', () => {
       ['subject', { type: 'ok', subject: 'a'.repeat(501) }],
       ['sessionId', { type: 'ok', sessionId: 'a'.repeat(257) }],
       ['message', { type: 'ok', message: 'a'.repeat(501) }],
-      ['emoji', { type: 'ok', emoji: 'a'.repeat(11) }],
+      ['emoji', { type: 'ok', emoji: 'a'.repeat(33) }],
     ])('rejects an over-long %s', async (_field, event) => {
       const fetchMock = vi.fn();
       const client = new LogDuckClient(opts(fetchMock));
@@ -682,5 +682,43 @@ describe('LogDuckClient', () => {
       await expect(client.send({ type: 'ok' }, { signal: AbortSignal.abort() })).rejects.toMatchObject({ name: 'AbortError' });
       expect(fetchMock).not.toHaveBeenCalled();
     });
+  });
+
+  it('treats null in an optional field as left out', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(accepted());
+    const client = new LogDuckClient(opts(fetchMock as never, { userId: 'user_1' }));
+    const nothing = null as never;
+    const result = await client.send({
+      type: 'a.b', subject: nothing, sessionId: nothing, message: nothing, time: nothing, data: nothing, emoji: nothing,
+      userId: nothing, userIp: nothing, userCountry: nothing, userRegion: nothing, userCity: nothing,
+      userLatitude: nothing, userLongitude: nothing,
+    });
+    expect(result).not.toBeNull();
+    expect(JSON.parse(fetchMock.mock.calls[0]![1].body)).toEqual({ type: 'a.b', source: 'test-suite', userid: 'user_1' });
+  });
+
+  it('reports data it cannot serialise as a 400, so nobody retries it', async () => {
+    const client = new LogDuckClient(opts(vi.fn() as never, { throwOnError: true }));
+    await expect(client.send({ type: 'a.b', data: { big: 1n } })).rejects.toMatchObject({ status: 400 });
+  });
+
+  it('refuses a key that is not printable ASCII without sending it', async () => {
+    const fetchMock = vi.fn();
+    const client = new LogDuckClient(opts(fetchMock as never, { apiKey: 'ld_æ', throwOnError: true }));
+    expect(client.validateConfiguration()).toBe(false);
+    await expect(client.send({ type: 'a.b' })).rejects.toMatchObject({ status: 400 });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("leaves a browser's own User-Agent alone, and sets one elsewhere", async () => {
+    const agents: (string | undefined)[] = [];
+    for (const userAgent of ['Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15', 'Node.js/22', undefined]) {
+      vi.stubGlobal('navigator', { userAgent });
+      const fetchMock = vi.fn().mockResolvedValue(accepted());
+      await new LogDuckClient(opts(fetchMock as never)).send({ type: 'a.b' });
+      agents.push(fetchMock.mock.calls[0]![1].headers['User-Agent']);
+    }
+    vi.unstubAllGlobals();
+    expect(agents).toEqual([undefined, expect.stringContaining('LogDuck-JS/'), expect.stringContaining('LogDuck-JS/')]);
   });
 });

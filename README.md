@@ -68,7 +68,7 @@ await logduck.send({
   message: 'Order placed on the Pro plan', // optional — the push notification body, max 500 chars
   time: new Date(),                       // optional — defaults to when the server received it
   data: { total: 4999, currency: 'NOK' }, // optional — any JSON-serialisable object, max 56 KiB as JSON
-  emoji: '🛒',                             // optional — shown next to the event, max 10 chars
+  emoji: '🛒',                             // optional — shown next to the event, max 32 chars
   userId: 'user_42',                      // optional — who did it, max 128 chars; more under The end user
 }, {
   signal: AbortSignal.timeout(5_000),     // optional — cancels the send, retries included
@@ -77,7 +77,10 @@ await logduck.send({
 
 Lengths are counted in UTF-16 code units, as the server counts them. `data` is
 measured as compact UTF-8 JSON, and anything over 57,344 bytes is refused
-before it is sent.
+before it is sent. So is an event whose `data` holds a cycle or a `BigInt`; `NaN`
+and infinities arrive as `null`. Send an integer above 2^53 as a string, since a
+JavaScript number cannot hold it exactly. An optional field set to `null` is left
+out.
 
 One client per process is enough — it holds no connection state.
 
@@ -112,7 +115,7 @@ await logduck.send({
 
 **Where the user is.** An event from your server is otherwise placed where the server is. Send one of these:
 
-- `userIp`: the user's address, for example from `X-Forwarded-For`. LogDuck looks up the location and does not store the address. It is personal data, so your privacy notice should say that you send it. Leave it out in a browser or an app, where LogDuck already sees the address.
+- `userIp`: the user's address, for example the first address in `X-Forwarded-For`, without a port. LogDuck looks up the location and does not store the address. It is personal data, so your privacy notice should say that you send it. Leave it out in a browser or an app, where LogDuck already sees the address.
 - `userCountry` (two-letter code), with `userRegion` and `userCity` by name. Add the region when the city's name is not unique in its country.
 - `userLatitude` and `userLongitude`, together. They are rounded to 2 decimals, about 1 km, before they are sent.
 
@@ -166,7 +169,7 @@ try {
 
 `LogDuckError` carries `status`, `code` (the server's error code, when the
 response had one), `body`, `retryAfterMs` and `cause`. Its message is the
-server's when the server gave one.
+server's own for a 4xx that has one; a 429 adds how long to wait.
 
 | Status | `code` | Meaning |
 |---|---|---|
@@ -280,10 +283,13 @@ not tracked automatically.
 Or as a script tag, with no bundler:
 
 ```html
-<script async src="https://cdn.jsdelivr.net/npm/logduck/dist/usage.global.js" data-key="ld_..."></script>
+<script async src="https://cdn.jsdelivr.net/npm/logduck@0.1/dist/usage.global.js" data-key="ld_..."></script>
 ```
 
-Then `window.logduck.search('ducks')`. The key is a **client key** created for
+Then `window.logduck?.search('ducks')`; the `?.` covers a click before the script
+has loaded, or an ad blocker that stopped it. A content security policy needs
+`https://cdn.jsdelivr.net` in `script-src` and `https://api.logduck.com` in
+`connect-src`. The key is a **client key** created for
 the site in the dashboard, with the site's origins listed: the key ships in the
 page, and the origin list is what stops another site spending your allowance.
 A server key is refused.
@@ -296,10 +302,10 @@ A server key is refused.
 | `usage.search(term)` | A site search. Stored only if the environment has search terms switched on; digit runs of six or more are masked on the server |
 | `dimensions`, `usage.setDimensions({...})` | Up to ten lowercase keys describing the page — `dealer`, `section`, `variant` — never an identifier: keys the server reserves, like `email` or `user_id`, are dropped with a warning |
 | `sampleRate: 8` | Send one hit in eight. A power of two up to 1,024, and the environment must allow it (off by default); sent hits carry the rate and the dashboard weights them back |
-| `consent(true)` | The visitor agreed to be recognised across visits: a random visitor ID is minted and kept for thirteen months, in local storage or, when `cookieDomain` is set, in a first-party cookie (`.example.com` for one visitor across subdomains). It is not extended by later visits; once it expires the visitor is anonymous until `consent(true)` is called again. `consent(false)` deletes it. Ignored under Global Privacy Control. Stored by the server only once your organization has switched identity collection on in Settings and declared its basis; until then it is stripped and counted |
+| `consent(true)` | The visitor agreed to be recognised across visits: a random visitor ID is minted and kept for thirteen months, in local storage or, when `cookieDomain` is set, in a first-party cookie (`.example.com` for one visitor across subdomains). It is not extended by later visits; once it expires the visitor is anonymous until `consent(true)` is called again. `consent(false)` deletes it, in every open tab and from hits not yet sent. Ignored under Global Privacy Control. Stored by the server only once your organization has switched identity collection on in Settings and declared its basis; until then it is stripped and counted |
 | `host` | The hostname to report, when one key serves several. Defaults to `location.hostname` |
 | `logger` | Anything with a `.warn()` method. Defaults to `console` |
-| `baseUrl` | Override only for a self-hosted deployment |
+| `baseUrl` | Override only for a self-hosted deployment; `https` only (`http` for localhost) |
 | `usage.stop()` | Ends the current page (its `page.leave`), detaches the listeners and sends what is queued |
 | `userId` | Your own ID for the signed-in user, when you know it as the tracker is created. Links every hit to them, from the first page view on, and marks it logged in. Needs no consent call and stores nothing on the device, so it works under a contract, legitimate-interest or public-task basis |
 | `usage.identify(userId)` | The same for a sign-in that happens later |

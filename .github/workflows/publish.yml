@@ -98,11 +98,22 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
-      - run: npm run check:exports
 
-      # `npm publish` runs prepublishOnly, which builds. Publishing the built
-      # dist without that would risk shipping a stale one from the cache.
-      #
+      # Packed once, checked, and published as it is, so what was checked is what ships. Packing
+      # runs the build.
+      - name: Pack and check
+        id: pack
+        run: |
+          tarball="$PWD/$(npm pack --silent | tail -n 1)"
+          for file in index.js index.cjs index.d.ts index.d.cts usage.js usage.cjs usage.d.ts usage.d.cts usage.global.js; do
+            if ! tar -tzf "$tarball" | grep -x "package/dist/$file" >/dev/null; then
+              echo "::error::dist/$file is missing from the package."
+              exit 1
+            fi
+          done
+          npx attw "$tarball" --profile node16
+          echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
+
       # No token, and no NODE_AUTH_TOKEN: npm authenticates from the OIDC token
       # granted by `id-token: write` above. This requires the package to name
       # this repository and this workflow file as a trusted publisher in its
@@ -115,4 +126,4 @@ jobs:
       - name: Publish
         # --tag latest is explicit because 0.1.0 is numbered below the retired 1.x and
         # 2.x releases, and npm will not implicitly move `latest` to a lower version.
-        run: npm publish --provenance --access public --tag latest
+        run: npm publish "${{ steps.pack.outputs.tarball }}" --provenance --access public --tag latest

@@ -39,3 +39,18 @@ export function parseRetryAfter(header: string | null): number | undefined {
 export function utf8Length(text: string): number {
   return new TextEncoder().encode(text).length;
 }
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+/** An absolute https URL with a host; plain http only for a loopback host. */
+export function isUsableBaseUrl(baseUrl: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(baseUrl);
+  } catch {
+    return false;
+  }
+  if (!url.hostname) return false;
+  if (url.protocol === 'https:') return true;
+  return url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname);
+}
