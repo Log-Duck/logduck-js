@@ -9,12 +9,16 @@ All notable changes to this package. The format follows
 The first beta. Until 1.1.0, a new minor version may contain breaking changes; this file lists them. The higher-numbered releases below came before it. They were pre-launch and are being retired from the registry, and their numbers can't be reused.
 
 ### Added
+- `userId` on an event: the end user who acted, with the `userId` option and `setUserId()` as the default for events that set none.
+- Where the end user is: `userIp`, `userCountry`, `userRegion`, `userCity`, `userLatitude` and `userLongitude`.
 - `send(event, { signal })`: an `AbortSignal` cancels the send, including the wait before a retry. Aborting rejects with the signal's reason, even with `throwOnError` off.
 - `LogDuckError.code`: the server's error code from the response body, e.g. `EVENT_CAP_EXCEEDED`.
 - `npm run check:exports` (`@arethetypeswrong/cli`) in CI and before publishing.
 - CI runs weekly as well as on pushes and pull requests, on `actions/setup-node` v7. A manual publish run refuses any ref that is not a `v*` tag matching `package.json`.
 
 ### Changed
+- An event type the server would refuse, such as `order-placed`, is refused before it is sent.
+- `logduck/usage` no longer sends a session id; the server never used it for a page.
 - The monthly event cap (429 `EVENT_CAP_EXCEEDED`) is no longer reported as a 60-second rate limit. It is never retried or waited for, its message names the cap and its reset, and `retryAfterMs` is set only when the server sent `Retry-After`.
 - Error messages are the server's own when the response carries one; defaults for 401, 403 and 413 are clearer.
 - The timeout now covers reading the response body as well as the headers.

@@ -97,11 +97,11 @@ describe('createUsage', () => {
       samplerate: 1,
     });
     expect(body!.hits[0]!.id).toMatch(/^[0-9a-f]{32}$/);
-    expect(typeof body!.hits[0]!.sessionid).toBe('string');
+    expect(body!.hits[0]).not.toHaveProperty('sessionid');
     usage.stop();
   });
 
-  it('stores nothing on the device: a new id per page load, and sessionStorage untouched', async () => {
+  it('stores nothing on the device, and sends nothing that links two page loads', async () => {
     const first = make({ autoTrack: false });
     first.page({ path: '/a' });
     await vi.advanceTimersByTimeAsync(1000);
@@ -111,8 +111,10 @@ describe('createUsage', () => {
     await vi.advanceTimersByTimeAsync(1000);
     second.stop();
     const views = sentBodies(fetchMock).flatMap((body) => body.hits).filter((h) => h.type === 'page.view');
-    const [a, b] = views.map((h) => h.sessionid);
-    expect(a).not.toBe(b);
+    expect(views).toHaveLength(2);
+    for (const view of views) {
+      for (const field of ['sessionid', 'visitorid', 'userid']) expect(view).not.toHaveProperty(field);
+    }
     expect(sessionStorage.length).toBe(0);
     expect(localStorage.length).toBe(0);
   });

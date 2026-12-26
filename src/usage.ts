@@ -144,7 +144,6 @@ interface Hit {
   host?: string;
   referrer?: string;
   title?: string;
-  sessionid: string;
   platform: 'web';
   sdkversion: string;
   durationms?: number;
@@ -298,9 +297,8 @@ export function createUsage(options: UsageOptions): Usage {
   }
 
   let dimensions = cleanDimensions(options.dimensions, warn);
-  // One id per page load, held in memory: the server joins loads into sessions itself, from a
-  // key that rotates daily, so nothing is stored on or read from the device.
-  const sessionid = randomId();
+  // No session id is sent: the server joins page loads into sessions itself, from a key that
+  // rotates daily, so nothing is stored on or read from the device.
   // Identity (consented mode). Nothing is stored until consent(true); an ID stored on an
   // earlier visit is reused, unless GPC is now on - the signal wins over an old consent.
   let visitorId: string | undefined = gpcSignalled() ? undefined : readVisitorId(now());
@@ -335,11 +333,11 @@ export function createUsage(options: UsageOptions): Usage {
     return options.host ?? (location.hostname || undefined);
   }
 
-  function enqueue(hit: Omit<Hit, 'id' | 'time' | 'sessionid' | 'platform' | 'sdkversion' | 'samplerate'>): void {
+  function enqueue(hit: Omit<Hit, 'id' | 'time' | 'platform' | 'sdkversion' | 'samplerate'>): void {
     if (stopped) return;
     const id = randomId();
     if (!sampleKeeps(id, sampleRate)) return;
-    const full: Hit = { id, time: new Date(now()).toISOString(), sessionid, platform: 'web', sdkversion: VERSION, samplerate: sampleRate, ...hit };
+    const full: Hit = { id, time: new Date(now()).toISOString(), platform: 'web', sdkversion: VERSION, samplerate: sampleRate, ...hit };
     // Cut to the server's limits: over any of them the server discards the hit and still answers 204.
     full.path = cut(full.path, PATH_MAX);
     if (full.referrer !== undefined) full.referrer = cut(full.referrer, REFERRER_MAX);

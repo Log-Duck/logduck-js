@@ -51,7 +51,18 @@ const LIMITS = {
   sessionId: 256,
   message: 500,
   emoji: 10,
+  userId: 128,
 } as const;
+
+/** The server's rule for a type, which it lowercases first. */
+const TYPE_PATTERN = /^[A-Za-z][A-Za-z0-9_.]*$/;
+
+const COUNTRY_PATTERN = /^[A-Za-z]{2}$/;
+
+/** A name with none of these looks empty, so the server refuses it. */
+const VISIBLE_CHARACTER = /[^\s\u200B-\u200D\u2060\uFEFF]/u;
+
+const PLACE_NAME_MAX = 100;
 
 /**
  * Sends events to LogDuck.
@@ -66,6 +77,7 @@ const LIMITS = {
 export class LogDuckClient {
   private readonly apiKey: string;
   private readonly source: string;
+  private userId: unknown;
   private readonly throwOnError: boolean;
   private readonly retryEnabled: boolean;
   private readonly maxRetryDelayMs: number;
@@ -83,6 +95,7 @@ export class LogDuckClient {
     // it as a network failure and retry it. It is a configuration error instead.
     this.apiKeyValid = this.apiKey !== '' && !/[\u0000-\u001f\u007f]/.test(this.apiKey);
     this.source = options.source ?? '';
+    this.userId = options.userId;
     this.throwOnError = options.throwOnError ?? false;
     this.retryEnabled = options.retryEnabled ?? true;
     this.maxRetryDelayMs = options.maxRetryDelayMs ?? 10_000;
@@ -110,6 +123,15 @@ export class LogDuckClient {
   }
 
   /**
+   * Sets the user id for later events that set none of their own: call it at
+   * sign-in, and with nothing at sign-out. Not for a server that handles
+   * several users, where it would put one person's id on another's events.
+   */
+  setUserId(userId?: string | null): void {
+    this.userId = userId;
+  }
+
+  /**
    * Checks the configuration without sending anything. Returns false and logs
    * a warning for each problem, so it is useful as a startup assertion.
    */
@@ -132,6 +154,12 @@ export class LogDuckClient {
       valid = false;
     } else if (this.source.length > LIMITS.source) {
       this.warn(`LogDuck validation failed: source exceeds ${LIMITS.source} characters`);
+      valid = false;
+    }
+
+    const userIdProblem = textProblem('userId', this.userId, LIMITS.userId);
+    if (userIdProblem) {
+      this.warn(`LogDuck validation failed: default ${userIdProblem}`);
       valid = false;
     }
 
@@ -173,6 +201,14 @@ export class LogDuckClient {
         time: event.time instanceof Date ? event.time.toISOString() : event.time,
         data: event.data,
         emoji: event.emoji,
+        // Unset falls back to the default; empty is how an event says it has no user.
+        userid: (event.userId ?? this.userId) || undefined,
+        userip: event.userIp,
+        usercountry: event.userCountry,
+        userregion: event.userRegion,
+        usercity: event.userCity,
+        userlat: coordinate(event.userLatitude),
+        userlon: coordinate(event.userLongitude),
       });
     } catch (cause) {
       // A circular or BigInt-holding `data`, or an invalid Date. With
@@ -381,18 +417,27 @@ export class LogDuckClient {
   private validateEvent(event: LogDuckEvent): string | null {
     if (typeof event?.type !== 'string' || !event.type.trim()) return 'type is required';
     if (event.type.length > LIMITS.type) return `type exceeds ${LIMITS.type} characters`;
+    if (!TYPE_PATTERN.test(event.type)) {
+      return 'type may contain only letters, digits, underscores and dots, and must start with a letter';
+    }
     if (!this.apiKey) return 'API key is not configured';
     if (!this.apiKeyValid) return 'API key is invalid';
     if (!this.source) return 'source is not configured';
     if (this.source.length > LIMITS.source) return `source exceeds ${LIMITS.source} characters`;
     if (!this.baseUrlValid) return 'baseUrl is not an absolute https URL (http only for localhost)';
     // Lengths are UTF-16 code units, as the server's own string length is.
-    for (const field of ['subject', 'sessionId', 'message', 'emoji'] as const) {
+    for (const field of ['subject', 'sessionId', 'message', 'emoji', 'userId'] as const) {
       const value: unknown = event[field];
-      if (value === undefined) continue;
-      if (typeof value !== 'string') return `${field} must be a string`;
-      if (value.length > LIMITS[field]) return `${field} exceeds ${LIMITS[field]} characters`;
+      if (value === null) return `${field} must be a string`;
+      const problem = textProblem(field, value, LIMITS[field]);
+      if (problem) return problem;
     }
+    if (event.userId === undefined) {
+      const problem = textProblem('userId', this.userId, LIMITS.userId);
+      if (problem) return `default ${problem}`;
+    }
+    const location = locationProblem(event);
+    if (location) return location;
     if (event.data !== undefined) {
       const bytes = utf8Length(JSON.stringify(event.data) ?? '');
       if (bytes > DATA_BYTES_MAX) return `data exceeds ${DATA_BYTES_MAX} bytes as JSON (${bytes})`;
@@ -411,6 +456,52 @@ export class LogDuckClient {
     if (error) this.logger.warn(`[LogDuck] ${message}`, error);
     else this.logger.warn(`[LogDuck] ${message}`);
   }
+}
+
+/** Why an optional text field cannot be sent, or null. */
+function textProblem(field: string, value: unknown, max: number): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') return `${field} must be a string`;
+  return value.length > max ? `${field} exceeds ${max} characters` : null;
+}
+
+/** What is wrong with where the event says its user is, or null. The server's rules. */
+function locationProblem(event: LogDuckEvent): string | null {
+  // Typed as unknown: a JavaScript caller can pass anything.
+  const { userIp, userCountry, userRegion, userCity, userLatitude, userLongitude }: Record<string, unknown> = { ...event };
+
+  // The format is left to the server, since there is no parser for it here.
+  if (userIp !== undefined) {
+    if (typeof userIp !== 'string') return 'userIp must be a string';
+    if (!userIp.trim()) return 'userIp must not be blank; leave it out instead';
+  }
+  if (userCountry !== undefined && (typeof userCountry !== 'string' || !COUNTRY_PATTERN.test(userCountry))) {
+    return 'userCountry must be a two-letter ISO 3166-1 code, e.g. "NO"';
+  }
+  for (const [field, name] of [['userRegion', userRegion], ['userCity', userCity]] as const) {
+    if (name === undefined) continue;
+    if (typeof name !== 'string') return `${field} must be a string`;
+    if (!VISIBLE_CHARACTER.test(name)) return `${field} must not be blank; leave it out instead`;
+    if (name.trim().length > PLACE_NAME_MAX) return `${field} exceeds ${PLACE_NAME_MAX} characters`;
+    if (userCountry === undefined) return `userCountry is required with ${field}`;
+  }
+  if ((userLatitude === undefined) !== (userLongitude === undefined)) {
+    return 'userLatitude and userLongitude must be set together';
+  }
+  for (const [field, degrees, max] of [['userLatitude', userLatitude, 90], ['userLongitude', userLongitude, 180]] as const) {
+    if (degrees === undefined) continue;
+    // Written so that NaN fails too.
+    if (typeof degrees !== 'number' || !(Math.abs(degrees) <= max)) return `${field} must be a number between -${max} and ${max}`;
+  }
+  return null;
+}
+
+/**
+ * Two decimals, about 1 km: what the server keeps. Rounding here means an exact
+ * position never leaves the caller. A string because CloudEvents has no decimal type.
+ */
+function coordinate(degrees: number | undefined): string | undefined {
+  return degrees?.toFixed(2);
 }
 
 /**

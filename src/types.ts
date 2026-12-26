@@ -3,12 +3,15 @@ export interface LogDuckEvent {
   /**
    * What happened, e.g. `user.signup` (required, max 100 characters).
    *
-   * The server lowercases this and requires it to match
-   * `^[a-z][a-z0-9_.]*$` — letters, digits, underscores and dots, starting
-   * with a letter. A hyphen is rejected with a 400.
+   * Letters, digits, underscores and dots, starting with a letter. Anything
+   * else, such as a hyphen, is refused before it is sent. The server
+   * lowercases it.
    */
   type: string;
-  /** The resource the event is about, e.g. a user or order id (max 500). */
+  /**
+   * What the event happened to, e.g. an order id (max 500). The person who
+   * acted goes in `userId`.
+   */
   subject?: string;
   /**
    * Groups related events within a session (max 256).
@@ -31,6 +34,33 @@ export interface LogDuckEvent {
   data?: Record<string, unknown>;
   /** Shown alongside the event in the dashboard (max 10 characters). */
   emoji?: string;
+  /**
+   * The end user who acted, as your own id for them (max 128). Use an opaque
+   * id rather than an email address. Overrides {@link LogDuckOptions.userId};
+   * an empty string sends no user id at all.
+   */
+  userId?: string;
+  /**
+   * The end user's IPv4 or IPv6 address, for a server that sends events on
+   * their behalf: without it, or one of the fields below, the event is placed
+   * where the server is. LogDuck looks the location up and does not store the
+   * address. Leave it out in a browser or an app, where LogDuck already sees
+   * it. Ignored when a field below is set.
+   */
+  userIp?: string;
+  /** ISO 3166-1 alpha-2 code, e.g. `NO`. Required with `userRegion` or `userCity`. */
+  userCountry?: string;
+  /** State, province or region, by name (max 100). */
+  userRegion?: string;
+  /** City, by name (max 100). */
+  userCity?: string;
+  /**
+   * Decimal degrees, -90 to 90, together with `userLongitude`. Sent rounded to
+   * 2 decimals, about 1 km.
+   */
+  userLatitude?: number;
+  /** Decimal degrees, -180 to 180, together with `userLatitude`. Sent rounded to 2 decimals. */
+  userLongitude?: number;
 }
 
 /** Per-call options for {@link LogDuckClient.send}. */
@@ -72,6 +102,13 @@ export interface LogDuckOptions {
    * Set once at construction; it is attached to every event.
    */
   source: string;
+  /**
+   * The user id for events that set none of their own (max 128), for a page or
+   * app with one signed-in user. Change it with {@link LogDuckClient.setUserId}.
+   * Leave it unset on a server that handles several users, and set `userId` on
+   * each event instead.
+   */
+  userId?: string;
   /**
    * When false (the default) errors are logged and `send` resolves to `null`.
    * When true they reject with a {@link LogDuckError}.
