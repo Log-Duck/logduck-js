@@ -23,8 +23,6 @@ export class LogDuckError extends Error {
    * bound, and undefined when the server did not say.
    */
   readonly retryAfterMs?: number;
-  /** The underlying network or parse failure, when there was one. */
-  readonly cause?: unknown;
 
   constructor(
     message: string,
@@ -33,19 +31,15 @@ export class LogDuckError extends Error {
       code?: string;
       body?: string;
       retryAfterMs?: number;
+      /** The underlying network or parse failure, when there was one. */
       cause?: unknown;
     } = {}
   ) {
-    super(message);
+    super(message, options);
     this.name = 'LogDuckError';
     this.status = options.status;
     this.code = options.code;
     this.body = options.body;
     this.retryAfterMs = options.retryAfterMs;
-    this.cause = options.cause;
-
-    // Without this, `instanceof LogDuckError` is false when the package is
-    // consumed as CommonJS compiled down to ES5.
-    Object.setPrototypeOf(this, LogDuckError.prototype);
   }
 }

@@ -298,7 +298,6 @@ A server key is refused.
 | `sampleRate: 8` | Send one hit in eight. A power of two up to 1,024, and the environment must allow it (off by default); sent hits carry the rate and the dashboard weights them back |
 | `consent(true)` | The visitor agreed to be recognised across visits: a random visitor ID is minted and kept for thirteen months, in local storage or, when `cookieDomain` is set, in a first-party cookie (`.example.com` for one visitor across subdomains). It is not extended by later visits; once it expires the visitor is anonymous until `consent(true)` is called again. `consent(false)` deletes it. Ignored under Global Privacy Control. Stored by the server only once your organization has switched identity collection on in Settings and declared its basis; until then it is stripped and counted |
 | `host` | The hostname to report, when one key serves several. Defaults to `location.hostname` |
-| `flushIntervalMs` | How long hits wait to be batched. Default 1,000 |
 | `logger` | Anything with a `.warn()` method. Defaults to `console` |
 | `baseUrl` | Override only for a self-hosted deployment |
 | `usage.stop()` | Ends the current page (its `page.leave`), detaches the listeners and sends what is queued |

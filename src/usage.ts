@@ -1,19 +1,13 @@
-import { parseRetryAfter, utf8Length } from './http.js';
 import { isPowerOfTwo, sampleKeeps } from './sampling.js';
+import { DEFAULT_BASE_URL, parseRetryAfter, randomId, utf8Length, VERSION } from './shared.js';
 import type { LogDuckLogger } from './types.js';
 
-/**
- * Replaced with the package version at build time (see tsup.config.ts).
- */
-declare const __VERSION__: string;
-const VERSION = typeof __VERSION__ === 'string' ? __VERSION__ : '0.0.0-dev';
-
-const DEFAULT_BASE_URL = 'https://api.logduck.com';
 /** The server accepts at most this many hits per request. */
 const HITS_PER_REQUEST = 50;
 /** Hits waiting in memory before the oldest are dropped. There is no storage in anonymous mode. */
-const DEFAULT_QUEUE_LIMIT = 200;
-const DEFAULT_FLUSH_MS = 1000;
+const QUEUE_LIMIT = 200;
+/** How long hits wait to be batched. */
+const FLUSH_MS = 1000;
 /** Largest rate the server accepts, and the largest a page could usefully sample at. */
 const SAMPLE_RATE_MAX = 1024;
 const DIMENSION_KEYS_MAX = 10;
@@ -87,14 +81,8 @@ export interface UsageOptions {
   cookieDomain?: string;
   /** Where warnings go. Defaults to `console`. */
   logger?: LogDuckLogger;
-  /** How long hits wait to be batched before a flush. Default one second. */
-  flushIntervalMs?: number;
-  /** Injected for tests. */
+  /** Injected for tests. Defaults to the global `fetch`. */
   fetch?: typeof globalThis.fetch;
-  /** Injected for tests. Defaults to `navigator.sendBeacon`. */
-  sendBeacon?: (url: string, body: string) => boolean;
-  /** Injected for tests. Defaults to `Date.now`. */
-  now?: () => number;
 }
 
 export interface PageOptions {
@@ -168,16 +156,6 @@ interface Hit {
   loggedin?: boolean;
 }
 
-function randomId(): string {
-  const c = globalThis.crypto;
-  if (c && typeof c.randomUUID === 'function') return c.randomUUID().replace(/-/g, '');
-  if (c && typeof c.getRandomValues === 'function') {
-    const bytes = c.getRandomValues(new Uint8Array(16));
-    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-  }
-  return Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
-}
-
 const VISITOR_KEY = 'logduck_vid';
 const VISITOR_MAX_AGE_S = 13 * 30 * 24 * 60 * 60; // thirteen months, the French regulator's analytics ceiling
 
@@ -197,29 +175,22 @@ function cleanUserId(id: unknown): string | undefined {
 }
 
 function gpcSignalled(): boolean {
-  return typeof navigator !== 'undefined' && (navigator as Navigator & { globalPrivacyControl?: boolean }).globalPrivacyControl === true;
+  return (navigator as Navigator & { globalPrivacyControl?: boolean }).globalPrivacyControl === true;
 }
 
 /**
  * The stored visitor ID, if consent was granted on an earlier visit; cookie first, then local
  * storage. The cookie expires by itself; local storage does not, so it holds the expiry beside
- * the ID, and an expired entry is removed and reads as absent. A bare ID from an earlier version
- * is migrated in place to an entry with an expiry.
+ * the ID, and an entry that has expired or cannot be read is removed.
  */
-function readVisitorId(nowMs: number): string | undefined {
+function readVisitorId(): string | undefined {
   try {
     const fromCookie = document.cookie.split(';').map((c) => c.trim()).find((c) => c.startsWith(`${VISITOR_KEY}=`));
     if (fromCookie) return fromCookie.slice(VISITOR_KEY.length + 1) || undefined;
     const stored = localStorage.getItem(VISITOR_KEY);
     if (!stored) return undefined;
     const entry = parseStoredVisitor(stored);
-    if (!entry) {
-      // Written before IDs carried an expiry: the bare ID. Kept, and given the full lifetime
-      // from now, since when it was minted is not known.
-      localStorage.setItem(VISITOR_KEY, JSON.stringify({ id: stored, expires: nowMs + VISITOR_MAX_AGE_S * 1000 }));
-      return stored;
-    }
-    if (entry.expires > nowMs) return entry.id;
+    if (entry && entry.expires > Date.now()) return entry.id;
     localStorage.removeItem(VISITOR_KEY);
     return undefined;
   } catch {
@@ -234,18 +205,18 @@ function parseStoredVisitor(stored: string): { id: string; expires: number } | u
       return { id: parsed.id, expires: parsed.expires };
     }
   } catch {
-    // A bare ID, written before IDs carried an expiry.
+    // Not JSON.
   }
   return undefined;
 }
 
-function writeVisitorId(id: string, cookieDomain: string | undefined, nowMs: number): void {
+function writeVisitorId(id: string, cookieDomain: string | undefined): void {
   try {
     if (cookieDomain) {
       const secure = location.protocol === 'https:' ? '; Secure' : '';
       document.cookie = `${VISITOR_KEY}=${id}; Max-Age=${VISITOR_MAX_AGE_S}; Domain=${cookieDomain}; Path=/; SameSite=Lax${secure}`;
     } else {
-      localStorage.setItem(VISITOR_KEY, JSON.stringify({ id, expires: nowMs + VISITOR_MAX_AGE_S * 1000 }));
+      localStorage.setItem(VISITOR_KEY, JSON.stringify({ id, expires: Date.now() + VISITOR_MAX_AGE_S * 1000 }));
     }
   } catch {
     // Storage refused: the visitor is recognised for this page only.
@@ -295,13 +266,8 @@ export function createUsage(options: UsageOptions): Usage {
     warn('a tracker is already running on this page; returning it. Call stop() on it before creating another');
     return active;
   }
-  const now = options.now ?? Date.now;
   const url = `${(options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, '')}/v1/usage`;
-  const flushMs = options.flushIntervalMs ?? DEFAULT_FLUSH_MS;
-  const fetchImpl = options.fetch ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : undefined);
-  const beacon = options.sendBeacon ?? (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function'
-    ? (target: string, body: string) => navigator.sendBeacon(target, body)
-    : undefined);
+  const fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
 
   // Trimmed, as the events client does: a pasted newline would get every hit refused.
   const key = typeof options.key === 'string' ? options.key.trim() : '';
@@ -318,7 +284,7 @@ export function createUsage(options: UsageOptions): Usage {
   // rotates daily, so nothing is stored on or read from the device.
   // Identity (consented mode). Nothing is stored until consent(true); an ID stored on an
   // earlier visit is reused, unless GPC is now on - the signal wins over an old consent.
-  let visitorId: string | undefined = gpcSignalled() ? undefined : readVisitorId(now());
+  let visitorId: string | undefined = gpcSignalled() ? undefined : readVisitorId();
   let userId = cleanUserId(options.userId);
   let warnedGpc = false;
   const queue: Hit[] = [];
@@ -342,7 +308,7 @@ export function createUsage(options: UsageOptions): Usage {
   let lastLocation: string | undefined;
   // A history change waiting to be looked at; see onNavigate.
   let navTimer: ReturnType<typeof setTimeout> | undefined;
-  let viewStartedAt = now();
+  let viewStartedAt = Date.now();
   let maxScroll = 0;
   let leaveSent = false;
 
@@ -354,7 +320,7 @@ export function createUsage(options: UsageOptions): Usage {
     if (stopped) return;
     const id = randomId();
     if (!sampleKeeps(id, sampleRate)) return;
-    const full: Hit = { id, time: new Date(now()).toISOString(), platform: 'web', sdkversion: VERSION, samplerate: sampleRate, ...hit };
+    const full: Hit = { id, time: new Date().toISOString(), platform: 'web', sdkversion: VERSION, samplerate: sampleRate, ...hit };
     // Cut to the server's limits: over any of them the server discards the hit and still answers 204.
     full.path = cut(full.path, PATH_MAX);
     if (full.referrer !== undefined) full.referrer = cut(full.referrer, REFERRER_MAX);
@@ -370,7 +336,7 @@ export function createUsage(options: UsageOptions): Usage {
     queue.push(full);
     trimQueue();
     if (queue.length >= HITS_PER_REQUEST) flush('batch');
-    else if (!timer) timer = setTimeout(() => flush('timer'), flushMs);
+    else if (!timer) timer = setTimeout(() => flush('timer'), FLUSH_MS);
   }
 
   /**
@@ -390,9 +356,9 @@ export function createUsage(options: UsageOptions): Usage {
       clearTimeout(timer);
       timer = undefined;
     }
-    if ((reason === 'hide' || !fetchImpl) && beacon) {
+    if (reason === 'hide') {
       for (let batch = takeBatch(); batch; batch = takeBatch()) {
-        if (!beacon(url, batch.body)) {
+        if (!navigator.sendBeacon(url, batch.body)) {
           // Refused (too large or too many queued): leave it to fetch.
           splits.unshift(batch.hits);
           break;
@@ -427,7 +393,7 @@ export function createUsage(options: UsageOptions): Usage {
   }
 
   function pump(): void {
-    if (!fetchImpl || inFlight || retryTimer) return;
+    if (inFlight || retryTimer) return;
     const batch = takeBatch();
     if (!batch) return;
     inFlight = true;
@@ -461,11 +427,11 @@ export function createUsage(options: UsageOptions): Usage {
 
   /** Drops the oldest hits past the queue limit, warning the first time it happens. */
   function trimQueue(): void {
-    if (queue.length <= DEFAULT_QUEUE_LIMIT) return;
-    queue.splice(0, queue.length - DEFAULT_QUEUE_LIMIT);
+    if (queue.length <= QUEUE_LIMIT) return;
+    queue.splice(0, queue.length - QUEUE_LIMIT);
     if (!warnedOverflow) {
       warnedOverflow = true;
-      warn(`more than ${DEFAULT_QUEUE_LIMIT} hits are waiting to be sent; the oldest are being dropped`);
+      warn(`more than ${QUEUE_LIMIT} hits are waiting to be sent; the oldest are being dropped`);
     }
   }
 
@@ -499,7 +465,7 @@ export function createUsage(options: UsageOptions): Usage {
       type: 'page.leave',
       path: currentPath,
       host: hostname(),
-      durationms: Math.max(0, now() - viewStartedAt),
+      durationms: Math.max(0, Date.now() - viewStartedAt),
       maxscrollpct: Math.round(maxScroll),
     });
   }
@@ -511,7 +477,7 @@ export function createUsage(options: UsageOptions): Usage {
     currentPath = path;
     lastLocation = locationPath();
     currentHref = location.href;
-    viewStartedAt = now();
+    viewStartedAt = Date.now();
     maxScroll = scrollPercent();
     leaveSent = false;
   }
@@ -532,7 +498,7 @@ export function createUsage(options: UsageOptions): Usage {
       flush('hide');
     } else {
       // Back from the background: the dwell that follows is a new segment of the same page.
-      viewStartedAt = now();
+      viewStartedAt = Date.now();
       leaveSent = false;
     }
   };
@@ -616,7 +582,7 @@ export function createUsage(options: UsageOptions): Usage {
       }
       if (!visitorId) {
         visitorId = randomId();
-        writeVisitorId(visitorId, options.cookieDomain, now());
+        writeVisitorId(visitorId, options.cookieDomain);
       }
     },
     identify: (id) => {

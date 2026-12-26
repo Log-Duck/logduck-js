@@ -1,5 +1,5 @@
 import { LogDuckError } from './errors.js';
-import { parseRetryAfter, utf8Length } from './http.js';
+import { DEFAULT_BASE_URL, parseRetryAfter, randomId, utf8Length, VERSION } from './shared.js';
 import type {
   LogDuckEvent,
   LogDuckLogger,
@@ -7,16 +7,6 @@ import type {
   LogDuckResponse,
   SendOptions,
 } from './types.js';
-
-const DEFAULT_BASE_URL = 'https://api.logduck.com';
-
-/**
- * Replaced with the package version at build time (see tsup.config.ts).
- * `typeof` rather than a bare reference so running straight from source — in
- * the test suite, say — does not throw a ReferenceError.
- */
-declare const __VERSION__: string;
-const VERSION = typeof __VERSION__ === 'string' ? __VERSION__ : '0.0.0-dev';
 
 /** Delay before retrying a 5xx or a network failure. */
 const TRANSIENT_RETRY_MS = 1000;
@@ -87,7 +77,6 @@ export class LogDuckClient {
   private readonly apiKeyValid: boolean;
   private readonly logger: LogDuckLogger;
   private readonly fetchImpl: typeof globalThis.fetch;
-  private readonly userAgent: string;
 
   constructor(options: LogDuckOptions) {
     this.apiKey = typeof options.apiKey === 'string' ? options.apiKey.trim() : '';
@@ -103,16 +92,8 @@ export class LogDuckClient {
     this.baseUrl = (options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, '');
     this.baseUrlValid = isUsableBaseUrl(this.baseUrl);
     this.logger = options.logger ?? console;
-    this.userAgent = `LogDuck-JS/${VERSION}`;
-
-    const fetchImpl = options.fetch ?? globalThis.fetch;
-    if (typeof fetchImpl !== 'function') {
-      throw new LogDuckError(
-        'No fetch implementation available. LogDuck needs Node 22+ or an explicit `fetch` option.'
-      );
-    }
     // Unbound `globalThis.fetch` throws "Illegal invocation" in browsers.
-    this.fetchImpl = fetchImpl.bind(globalThis);
+    this.fetchImpl = (options.fetch ?? globalThis.fetch).bind(globalThis);
 
     if (!this.apiKey) this.warn('LogDuck API key is not configured - all requests will fail');
     else if (!this.apiKeyValid) this.warn('LogDuck API key is invalid - all requests will fail');
@@ -186,7 +167,7 @@ export class LogDuckClient {
    */
   async send(event: LogDuckEvent, options: SendOptions = {}): Promise<LogDuckResponse | null> {
     const { signal } = options;
-    throwIfAborted(signal);
+    signal?.throwIfAborted();
 
     let body: string;
     try {
@@ -234,7 +215,7 @@ export class LogDuckClient {
 
     // One key for the whole call, reused across retries: that is what makes a
     // retry safe, since the server deduplicates on it.
-    const idempotencyKey = randomKey();
+    const idempotencyKey = randomId();
     const maxAttempts = this.retryEnabled ? 2 : 1;
 
     // The whole send, retries and their waits included, fits in timeout + maxRetryDelay: each
@@ -256,7 +237,7 @@ export class LogDuckClient {
         const limit = left === undefined ? attemptLimit : Math.min(attemptLimit!, Math.max(0, left));
         ({ response, text } = await this.post(body, idempotencyKey, signal, limit));
       } catch (cause) {
-        throwIfAborted(signal);
+        signal?.throwIfAborted();
         // Network failure or timeout.
         const message = describe(cause);
         if (canRetry && fits(TRANSIENT_RETRY_MS)) {
@@ -394,7 +375,7 @@ export class LogDuckClient {
           'Content-Type': 'application/json',
           'X-API-Key': this.apiKey,
           'Idempotency-Key': idempotencyKey,
-          'User-Agent': this.userAgent,
+          'User-Agent': `LogDuck-JS/${VERSION}`,
         },
         // undefined-valued keys dropped out in JSON.stringify, which is what
         // the API expects for an omitted optional field.
@@ -510,23 +491,6 @@ function coordinate(degrees: number | undefined): string | undefined {
 }
 
 /**
- * The server requires 16-36 characters of `[A-Za-z0-9_-]`. A UUID is 36 with
- * hyphens, so it fits exactly.
- */
-function randomKey(): string {
-  if (typeof globalThis.crypto?.randomUUID === 'function') {
-    return globalThis.crypto.randomUUID();
-  }
-  // Older browsers over plain HTTP, where crypto.randomUUID is not exposed.
-  let key = '';
-  const alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
-  for (let i = 0; i < 32; i++) {
-    key += alphabet.charAt(Math.floor(Math.random() * alphabet.length));
-  }
-  return key;
-}
-
-/**
  * The server's error body is `{ error: { code, message, details? } }`. Anything
  * else — an HTML page from a proxy, an empty body — yields nothing.
  */
@@ -534,7 +498,6 @@ function parseErrorBody(text: string): { code?: string; message?: string; resets
   try {
     const parsed: unknown = JSON.parse(text);
     const error = (parsed as { error?: unknown } | null)?.error;
-    if (typeof error === 'string') return { message: error || undefined };
     if (!error || typeof error !== 'object') return {};
     const { code, message, details } = error as { code?: unknown; message?: unknown; details?: unknown };
     const resetsAt = (details as { resetsAt?: unknown } | null | undefined)?.resetsAt;
@@ -595,24 +558,16 @@ function stripPeriod(text: string): string {
   return text.replace(/\.+$/, '');
 }
 
-function abortReason(signal: AbortSignal): unknown {
-  return signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
-}
-
-function throwIfAborted(signal: AbortSignal | undefined): void {
-  if (signal?.aborted) throw abortReason(signal);
-}
-
 /** Resolves after `ms`, or rejects with the abort reason as soon as `signal` aborts. */
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
-      reject(abortReason(signal));
+      reject(signal.reason);
       return;
     }
     const onAbort = (): void => {
       clearTimeout(timer);
-      reject(abortReason(signal!));
+      reject(signal!.reason);
     };
     const timer = setTimeout(() => {
       signal?.removeEventListener('abort', onAbort);

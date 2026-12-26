@@ -49,6 +49,7 @@ describe('createUsage', () => {
     vi.useFakeTimers();
     fetchMock = vi.fn().mockResolvedValue(ok());
     beacon = vi.fn().mockReturnValue(true);
+    Object.defineProperty(navigator, 'sendBeacon', { value: beacon, configurable: true });
     silent.warn.mockClear();
     window.history.replaceState({}, '', '/pricing?utm_source=newsletter');
     document.title = 'Pricing';
@@ -67,7 +68,7 @@ describe('createUsage', () => {
   });
 
   const make = (extra: Record<string, unknown> = {}) => {
-    const usage = createUsage({ key: 'ld_test', logger: silent, fetch: fetchMock as never, sendBeacon: beacon as never, baseUrl: 'https://api.test', ...extra });
+    const usage = createUsage({ key: 'ld_test', logger: silent, fetch: fetchMock as never, baseUrl: 'https://api.test', ...extra });
     created.push(usage);
     return usage;
   };
@@ -652,20 +653,21 @@ describe('createUsage', () => {
   });
 
   it('stores the visitor ID in local storage with a thirteen-month expiry, and drops it once expired', async () => {
-    let clock = Date.UTC(2026, 0, 1);
-    const first = make({ autoTrack: false, now: () => clock });
+    const start = Date.UTC(2026, 0, 1);
+    vi.setSystemTime(start);
+    const first = make({ autoTrack: false });
     first.consent(true);
     const stored = JSON.parse(localStorage.getItem('logduck_vid')!) as { id: string; expires: number };
-    expect(stored.expires).toBe(clock + 13 * 30 * 24 * 60 * 60 * 1000);
+    expect(stored.expires).toBe(start + 13 * 30 * 24 * 60 * 60 * 1000);
     first.stop();
 
-    clock = stored.expires - 1;
-    const second = make({ autoTrack: false, now: () => clock });
+    vi.setSystemTime(stored.expires - 1);
+    const second = make({ autoTrack: false });
     second.page({ path: '/still' });
     second.stop();
 
-    clock = stored.expires;
-    const third = make({ autoTrack: false, now: () => clock });
+    vi.setSystemTime(stored.expires);
+    const third = make({ autoTrack: false });
     third.page({ path: '/expired' });
     expect(localStorage.getItem('logduck_vid')).toBeNull();
     third.consent(true);
@@ -677,21 +679,6 @@ describe('createUsage', () => {
     expect(hits.find((h) => h.path === '/still')!.visitorid).toBe(stored.id);
     expect(hits.find((h) => h.path === '/expired')).not.toHaveProperty('visitorid');
     third.stop();
-  });
-
-  it('migrates a visitor ID stored without an expiry: same ID, thirteen months from now', async () => {
-    const clock = Date.UTC(2026, 5, 1);
-    localStorage.setItem('logduck_vid', 'f'.repeat(32));
-    const usage = make({ autoTrack: false, now: () => clock });
-    usage.page({ path: '/a' });
-    await vi.advanceTimersByTimeAsync(1000);
-
-    expect(JSON.parse(localStorage.getItem('logduck_vid')!)).toEqual({
-      id: 'f'.repeat(32),
-      expires: clock + 13 * 30 * 24 * 60 * 60 * 1000,
-    });
-    expect(sentBodies(fetchMock)[0]!.hits[0]!.visitorid).toBe('f'.repeat(32));
-    usage.stop();
   });
 
   it('stop detaches the listeners and flushes', async () => {

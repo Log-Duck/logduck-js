@@ -44,8 +44,6 @@ jobs:
       - run: npm run build
 
       # Packs the package and resolves both entry points the way TypeScript
-      # does under node10, node16 (from CJS and from ESM) and bundler
-      # resolution. A wrong `types` condition in the exports map compiles fine
-      # here and only breaks a consumer, which is how 2.2.0 shipped ESM
-      # declarations to CommonJS projects.
+      # does under node16 (from CJS and from ESM) and bundler resolution. A wrong `types` condition in the exports map compiles fine
+      # here and only breaks a consumer.
       - run: npm run check:exports
