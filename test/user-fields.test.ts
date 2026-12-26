@@ -49,13 +49,15 @@ describe('the user id', () => {
     expect((await sent({ userId: own }, fallback)).userid).toBe(expected)
   );
 
-  it('follows setUserId from the next send', async () => {
+  it('follows setUserId and clearUserId from the next send', async () => {
     const { client, bodies } = setup();
-    for (const id of ['user_42', undefined, 'user_43', null]) {
-      client.setUserId(id);
-      await client.send({ type: 'order.placed' });
-    }
-    expect(bodies().map((b) => b.userid)).toEqual(['user_42', undefined, 'user_43', undefined]);
+    client.setUserId('user_42');
+    await client.send({ type: 'order.placed' });
+    client.clearUserId();
+    await client.send({ type: 'order.placed' });
+    client.setUserId('user_43');
+    await client.send({ type: 'order.placed' });
+    expect(bodies().map((b) => b.userid)).toEqual(['user_42', undefined, 'user_43']);
   });
 
   it('is at most 128 characters, whichever is sent', async () => {

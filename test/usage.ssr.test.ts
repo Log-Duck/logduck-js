@@ -10,6 +10,7 @@ describe('createUsage without a document', () => {
       usage.setDimensions({ a: 'b' });
       usage.consent(true);
       usage.identify('u');
+      usage.clearIdentity();
       usage.flush();
       usage.stop();
     }).not.toThrow();

@@ -71,6 +71,12 @@ export interface UsageOptions {
    * named like one.
    */
   dimensions?: Record<string, string>;
+  /**
+   * Your own ID for the signed-in user, when you know it as the tracker is created: every hit is
+   * linked to it from the first page view on. For a sign-in that happens later, use
+   * {@link Usage.identify}.
+   */
+  userId?: string;
   /** The hostname to report. Defaults to `location.hostname`. */
   host?: string;
   /**
@@ -122,9 +128,15 @@ export interface Usage {
   /**
    * Links later hits to your own user ID from an authenticated session (and marks them logged
    * in). Needs no visitor ID: under a contract, legitimate-interest or public-task basis this
-   * works without consent, because nothing is stored on the device. An empty string clears it.
+   * works without consent, because nothing is stored on the device. When the user is known as
+   * the tracker is created, set {@link UsageOptions.userId} instead.
    */
   identify(userId: string): void;
+  /**
+   * Forgets the user ID, at sign-out: later hits are no longer linked to it. The visitor ID is
+   * separate; `consent(false)` deletes that.
+   */
+  clearIdentity(): void;
   /** Sends whatever is queued now. */
   flush(): void;
   /**
@@ -177,6 +189,11 @@ function cut(text: string, max: number): string {
   if (text.length <= max) return text;
   const last = text.charCodeAt(max - 1);
   return text.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max);
+}
+
+/** Trimmed and cut to the server's limit; undefined when nothing is left. */
+function cleanUserId(id: unknown): string | undefined {
+  return (typeof id === 'string' && cut(id.trim(), 128)) || undefined;
 }
 
 function gpcSignalled(): boolean {
@@ -247,7 +264,7 @@ function clearVisitorId(cookieDomain: string | undefined): void {
 /** Inert: every method a no-op. What a server-rendered page or a worker gets. */
 function inert(): Usage {
   const nothing = (): void => {};
-  return { page: nothing, notFound: nothing, search: nothing, setDimensions: nothing, consent: nothing, identify: nothing, flush: nothing, stop: nothing };
+  return { page: nothing, notFound: nothing, search: nothing, setDimensions: nothing, consent: nothing, identify: nothing, clearIdentity: nothing, flush: nothing, stop: nothing };
 }
 
 /** The tracker running on this page, if any: two would each patch `history` and count every view twice. */
@@ -302,7 +319,7 @@ export function createUsage(options: UsageOptions): Usage {
   // Identity (consented mode). Nothing is stored until consent(true); an ID stored on an
   // earlier visit is reused, unless GPC is now on - the signal wins over an old consent.
   let visitorId: string | undefined = gpcSignalled() ? undefined : readVisitorId(now());
-  let userId: string | undefined;
+  let userId = cleanUserId(options.userId);
   let warnedGpc = false;
   const queue: Hit[] = [];
   // Halves of a batch the server refused as too large, each sent on its own before the queue.
@@ -603,8 +620,10 @@ export function createUsage(options: UsageOptions): Usage {
       }
     },
     identify: (id) => {
-      const trimmed = typeof id === 'string' ? cut(id.trim(), 128) : '';
-      userId = trimmed || undefined;
+      userId = cleanUserId(id);
+    },
+    clearIdentity: () => {
+      userId = undefined;
     },
     flush: () => flush('manual'),
     stop: () => {

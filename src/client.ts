@@ -124,11 +124,16 @@ export class LogDuckClient {
 
   /**
    * Sets the user id for later events that set none of their own: call it at
-   * sign-in, and with nothing at sign-out. Not for a server that handles
+   * sign-in, and {@link clearUserId} at sign-out. Not for a server that handles
    * several users, where it would put one person's id on another's events.
    */
-  setUserId(userId?: string | null): void {
+  setUserId(userId: string): void {
     this.userId = userId;
+  }
+
+  /** Forgets the default user id, at sign-out. */
+  clearUserId(): void {
+    this.userId = undefined;
   }
 
   /**

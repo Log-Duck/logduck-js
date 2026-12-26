@@ -276,6 +276,33 @@ describe('createUsage', () => {
     }
   });
 
+  it('links every hit to the userId option, the automatic first view included, until clearIdentity', async () => {
+    const usage = make({ userId: '  user-42  ' });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(sentBodies(fetchMock)[0]!.hits[0]).toMatchObject({ type: 'page.view', userid: 'user-42', loggedin: true });
+
+    fetchMock.mockClear();
+    usage.clearIdentity();
+    usage.search('ducks');
+    await vi.advanceTimersByTimeAsync(1000);
+    const later = sentBodies(fetchMock)[0]!.hits[0]!;
+    expect(later).not.toHaveProperty('userid');
+    expect(later).not.toHaveProperty('loggedin');
+    usage.stop();
+  });
+
+  it('clearIdentity leaves the consented visitor ID alone', async () => {
+    const usage = make({ autoTrack: false, userId: 'user-42' });
+    usage.consent(true);
+    usage.clearIdentity();
+    usage.page({ path: '/' });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(sentBodies(fetchMock)[0]!.hits[0]).toHaveProperty('visitorid');
+    expect(sentBodies(fetchMock)[0]!.hits[0]).not.toHaveProperty('userid');
+    usage.consent(false);
+    usage.stop();
+  });
+
   it('identify attaches the user id and logged-in to later hits without any visitor ID, and an empty id clears it', async () => {
     const usage = make({ autoTrack: false });
     usage.identify('  user-42  ');

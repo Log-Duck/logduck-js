@@ -9,7 +9,8 @@ All notable changes to this package. The format follows
 The first beta. Until 1.1.0, a new minor version may contain breaking changes; this file lists them. The higher-numbered releases below came before it. They were pre-launch and are being retired from the registry, and their numbers can't be reused.
 
 ### Added
-- `userId` on an event: the end user who acted, with the `userId` option and `setUserId()` as the default for events that set none.
+- `userId` on an event: the end user who acted, with the `userId` option, `setUserId()` and `clearUserId()` for the default on events that set none.
+- `logduck/usage`: a `userId` option, so the first page view is linked to the user too, and `clearIdentity()` for sign-out.
 - Where the end user is: `userIp`, `userCountry`, `userRegion`, `userCity`, `userLatitude` and `userLongitude`.
 - `send(event, { signal })`: an `AbortSignal` cancels the send, including the wait before a retry. Aborting rejects with the signal's reason, even with `throwOnError` off.
 - `LogDuckError.code`: the server's error code from the response body, e.g. `EVENT_CAP_EXCEEDED`.

@@ -108,7 +108,7 @@ await logduck.send({
 });
 ```
 
-**`userId`** is your own id for the person. Use an opaque id, not an email address. In a page or app with one signed-in user, set the default instead, with the `userId` option or `logduck.setUserId('user_42')` at sign-in and `logduck.setUserId()` at sign-out. It applies to every event that sets none of its own; an empty `userId` on an event sends no user id. Leave the default unset on a server that handles several users. It is separate from `identify` on the usage client.
+**`userId`** is your own id for the person. Use an opaque id, not an email address. In a page or app with one signed-in user, set the default instead, with the `userId` option or `logduck.setUserId('user_42')` at sign-in and `logduck.clearUserId()` at sign-out. It applies to every event that sets none of its own; an empty `userId` on an event sends no user id. Leave the default unset on a server that handles several users. It is separate from `identify` on the usage client.
 
 **Where the user is.** An event from your server is otherwise placed where the server is. Send one of these:
 
@@ -302,7 +302,9 @@ A server key is refused.
 | `logger` | Anything with a `.warn()` method. Defaults to `console` |
 | `baseUrl` | Override only for a self-hosted deployment |
 | `usage.stop()` | Ends the current page (its `page.leave`), detaches the listeners and sends what is queued |
-| `identify(userId)` | Links later hits to your own user from an authenticated session, and marks them logged in. Needs no consent call and stores nothing on the device, so it works under a contract, legitimate-interest or public-task basis. `identify('')` clears it |
+| `userId` | Your own ID for the signed-in user, when you know it as the tracker is created. Links every hit to them, from the first page view on, and marks it logged in. Needs no consent call and stores nothing on the device, so it works under a contract, legitimate-interest or public-task basis |
+| `usage.identify(userId)` | The same for a sign-in that happens later |
+| `usage.clearIdentity()` | Forgets the user ID, at sign-out |
 
 Until `consent(true)` is called, nothing is stored on the visitor's device: no
 cookie, no local or session storage, no persistent fingerprint. The one thing
