@@ -5,4 +5,5 @@ export type {
   LogDuckLogger,
   LogDuckOptions,
   LogDuckResponse,
+  SendOptions,
 } from './types.js';

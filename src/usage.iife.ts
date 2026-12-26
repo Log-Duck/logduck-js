@@ -5,7 +5,7 @@ import { createUsage, type Usage } from './usage.js';
  * tracking; the tracker is exposed as `window.logduck` for `search()` and friends.
  *
  * ```html
- * <script async src="https://cdn.jsdelivr.net/npm/logduck/dist/usage.global.js" data-key="ld_..."></script>
+ * <script async src="https://cdn.jsdelivr.net/npm/logduck@0.1/dist/usage.global.js" data-key="ld_..."></script>
  * ```
  */
 declare global {
@@ -19,7 +19,8 @@ const data = script?.dataset ?? {};
 const key = data.key ?? '';
 const sampleRate = data.sampleRate ? Number(data.sampleRate) : undefined;
 
-window.logduck = createUsage({
+// A second copy of the tag on the page must not start a second tracker.
+window.logduck ??= createUsage({
   key,
   baseUrl: data.baseUrl,
   sampleRate,

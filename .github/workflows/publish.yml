@@ -48,10 +48,11 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
-          cache: npm
+          # No dependency cache in the publishing job: a cache written by another
+          # workflow run is not something an npm release should build from.
           registry-url: https://registry.npmjs.org
 
       # Node 22 ships npm 10, which predates trusted publishing and would fall
@@ -68,13 +69,16 @@ jobs:
         run: |
           pkg=$(node -p "require('./package.json').version")
 
-          # A manual run has no tag to check against, so package.json stands alone.
-          if [[ "${{ github.ref_type }}" == "tag" ]]; then
-            tag="${GITHUB_REF_NAME#v}"
-            if [[ "$tag" != "$pkg" ]]; then
-              echo "::error::Tag says $tag but package.json says $pkg."
-              exit 1
-            fi
+          # A manual run too must be started on a v* tag (gh workflow run publish.yml --ref vX.Y.Z):
+          # from a branch it would publish whatever that branch holds, with no tag to match.
+          if [[ "${{ github.ref_type }}" != "tag" || "$GITHUB_REF_NAME" != v* ]]; then
+            echo "::error::Publishing runs only on a v* tag; this run is on ${{ github.ref_type }} '$GITHUB_REF_NAME'."
+            exit 1
+          fi
+          tag="${GITHUB_REF_NAME#v}"
+          if [[ "$tag" != "$pkg" ]]; then
+            echo "::error::Tag says $tag but package.json says $pkg."
+            exit 1
           fi
 
           echo "Publishing version $pkg"
@@ -95,9 +99,21 @@ jobs:
       - run: npm run typecheck
       - run: npm test
 
-      # `npm publish` runs prepublishOnly, which builds. Publishing the built
-      # dist without that would risk shipping a stale one from the cache.
-      #
+      # Packed once, checked, and published as it is, so what was checked is what ships. Packing
+      # runs the build.
+      - name: Pack and check
+        id: pack
+        run: |
+          tarball="$PWD/$(npm pack --silent | tail -n 1)"
+          for file in index.js index.cjs index.d.ts index.d.cts usage.js usage.cjs usage.d.ts usage.d.cts usage.global.js; do
+            if ! tar -tzf "$tarball" | grep -x "package/dist/$file" >/dev/null; then
+              echo "::error::dist/$file is missing from the package."
+              exit 1
+            fi
+          done
+          npx attw "$tarball" --profile node16
+          echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
+
       # No token, and no NODE_AUTH_TOKEN: npm authenticates from the OIDC token
       # granted by `id-token: write` above. This requires the package to name
       # this repository and this workflow file as a trusted publisher in its
@@ -108,4 +124,6 @@ jobs:
       # generating it anyway, and if a future npm rejects the combination the
       # run fails loudly rather than quietly shipping without attestation.
       - name: Publish
-        run: npm publish --provenance --access public
+        # --tag latest is explicit because 0.1.0 is numbered below the retired 1.x and
+        # 2.x releases, and npm will not implicitly move `latest` to a lower version.
+        run: npm publish "${{ steps.pack.outputs.tarball }}" --provenance --access public --tag latest

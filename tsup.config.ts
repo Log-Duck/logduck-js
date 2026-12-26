@@ -15,7 +15,8 @@ export default defineConfig([
     entry: ['src/index.ts', 'src/usage.ts'],
     format: ['esm', 'cjs'],
     dts: true,
-    clean: true,
+    // Not `clean`: the two builds run at once, and this one would delete the other's output.
+    // `npm run build` empties dist first.
     sourcemap: true,
     define,
   },
