@@ -82,6 +82,10 @@ and infinities arrive as `null`. Send an integer above 2^53 as a string, since a
 JavaScript number cannot hold it exactly. An optional field set to `null` is left
 out.
 
+The server answers 400 to an empty field name in `data`, one that starts and ends
+with two underscores, more than 20 levels, and field names of over 1,300 bytes
+together.
+
 One client per process is enough — it holds no connection state.
 
 **`message` is what a push notification shows.** Without it the body falls back
